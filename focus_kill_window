@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -e
+PID="$1"
+if [ -z "$PID" ] || ! [[ "$PID" =~ ^[0-9]+$ ]] || [ "$PID" -lt 100 ]; then
+    echo "Usage: focus_kill_window <pid> (pid must be numeric and >= 100)" >&2
+    exit 1
+fi
+kill -9 "$PID" 2>/dev/null && echo "Killed PID $PID" || echo "PID $PID not found (already dead)"

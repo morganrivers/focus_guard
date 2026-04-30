@@ -1,0 +1,156 @@
+#!/usr/bin/python3
+"""
+Offline focus-guard unlock.
+
+Default (interactive tty):
+  sudo focus_sudo_unlock_offline
+  Prints terminal QR pointing at unlock.html → scan with phone → phone fetches
+  the drand beacon and decrypts the tlock'd passcode → type the 8-hex passcode
+  back into this terminal. Constant-time compared against the stored passcode.
+
+Piped JSON (full beacon, no phone needed if you have the JSON):
+  echo '<beacon-json>' | sudo focus_sudo_unlock_offline
+"""
+import json, sys, hashlib, hmac, shutil, struct, os, subprocess
+
+ROUND_FILE       = "/etc/focus_guard_stop_round"
+TS_FILE          = "/etc/focus_guard_stop_ts"
+PUBKEY_FILE      = "/etc/focus_guard_pubkey"
+SESSION_DIR      = "/var/lib/focus_guard/session"
+PASSCODE_FILE    = SESSION_DIR + "/passcode"
+CT_FILE          = SESSION_DIR + "/ct"
+CHAIN_HASH       = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"
+UNLOCK_URL_BASE  = "https://morganrivers.nfshost.com/unlock.html"
+
+def read_file(path):
+    try:
+        return open(path).read().strip()
+    except Exception:
+        return None
+
+def do_unlock():
+    for f in [ROUND_FILE, TS_FILE, PUBKEY_FILE, "/etc/sudoers.d/dmrivers_focus"]:
+        try:
+            os.unlink(f)
+        except Exception:
+            pass
+    shutil.rmtree(SESSION_DIR, ignore_errors=True)
+    subprocess.run(["gpasswd", "-a", "dmrivers", "sudo"], check=False, capture_output=True)
+    print("Sudo restored.")
+
+def bls_verify_sig(sig_hex, round_num, pubkey_hex):
+    """BLS12-381 verification. Returns True/False/None (None = py_ecc missing)."""
+    try:
+        from py_ecc.bls.g2_primitives import signature_to_G1, pubkey_to_G2
+        from py_ecc.bls.hash_to_curve import hash_to_G1
+        from py_ecc.optimized_bls12_381 import pairing, G2 as g2_gen
+        DST       = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_"
+        msg       = hashlib.sha256(struct.pack(">Q", round_num)).digest()
+        sig_point = signature_to_G1(bytes.fromhex(sig_hex.lower()))
+        pk_point  = pubkey_to_G2(bytes.fromhex(pubkey_hex))
+        H         = hash_to_G1(msg, DST)
+        return pairing(g2_gen, sig_point) == pairing(pk_point, H)
+    except ImportError:
+        return None
+    except Exception as e:
+        print(f"BLS error: {e}", file=sys.stderr)
+        return False
+
+def basic_verify(beacon, stop_round):
+    rnd = beacon.get("round", 0)
+    if rnd < stop_round:
+        print(f"Round {rnd} < required {stop_round}.", file=sys.stderr)
+        return False
+    sig_hex  = beacon.get("signature", "")
+    rand_hex = beacon.get("randomness", "")
+    if sig_hex and rand_hex:
+        if hashlib.sha256(bytes.fromhex(sig_hex)).hexdigest() != rand_hex:
+            print("randomness != sha256(signature) — beacon looks invalid.", file=sys.stderr)
+            return False
+    return True
+
+def show_unlock_qr(stop_round, ct_hex):
+    url = f"{UNLOCK_URL_BASE}?r={stop_round}&ct={ct_hex}"
+    try:
+        subprocess.run(["qrencode", "-t", "UTF8", "-o", "-", url], check=False)
+    except FileNotFoundError:
+        print("(install qrencode to display QR here)")
+    print(f"URL: {url}")
+
+def passcode_unlock(stop_round):
+    stored = read_file(PASSCODE_FILE)
+    if not stored:
+        print(f"No stored passcode at {PASSCODE_FILE}.", file=sys.stderr)
+        print("This session was started before the passcode helper was installed,", file=sys.stderr)
+        print("or focus_session_init failed. Pipe the beacon JSON instead:", file=sys.stderr)
+        print("  curl -s https://api.drand.sh/" + CHAIN_HASH + f"/public/{stop_round}" +
+              " | sudo focus_sudo_unlock_offline", file=sys.stderr)
+        sys.exit(1)
+
+    ct_hex = read_file(CT_FILE)
+    if ct_hex:
+        print(f"Round required: {stop_round}")
+        print("Scan with phone — page decrypts the passcode after the round publishes:")
+        print()
+        show_unlock_qr(stop_round, ct_hex)
+        print()
+    else:
+        print(f"(No ciphertext at {CT_FILE} — type passcode if you have it from another channel.)")
+
+    try:
+        typed = input("Passcode (8 hex chars): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        sys.exit(1)
+
+    if len(typed) != 8 or not all(c in "0123456789abcdef" for c in typed):
+        print("Passcode must be exactly 8 hex chars.", file=sys.stderr)
+        sys.exit(1)
+
+    if hmac.compare_digest(typed, stored.lower()):
+        print("Passcode accepted.")
+        do_unlock()
+    else:
+        print("Passcode does not match.", file=sys.stderr)
+        sys.exit(1)
+
+def piped_beacon_unlock(stop_round, pubkey_hex):
+    try:
+        beacon = json.loads(sys.stdin.read().strip())
+    except (json.JSONDecodeError, KeyboardInterrupt) as e:
+        print(f"Invalid JSON: {e}", file=sys.stderr)
+        sys.exit(1)
+
+    if not basic_verify(beacon, stop_round):
+        sys.exit(1)
+
+    if pubkey_hex:
+        result = bls_verify_sig(beacon["signature"], beacon["round"], pubkey_hex)
+        if result is True:
+            print(f"BLS signature verified. Round {beacon['round']} >= {stop_round}.")
+        elif result is None:
+            print("py_ecc unavailable — basic checks only (round + randomness hash). Unlocking.")
+        else:
+            print("BLS signature invalid.", file=sys.stderr)
+            sys.exit(1)
+    else:
+        print(f"No stored pubkey — basic checks only. Round {beacon['round']} >= {stop_round}.")
+
+    do_unlock()
+
+def main():
+    stop_round_str = read_file(ROUND_FILE)
+    if not stop_round_str:
+        print("No active focus session.", file=sys.stderr)
+        sys.exit(1)
+    stop_round = int(stop_round_str)
+    if stop_round == 0:
+        print("Session uses system clock only — run: sudo focus_sudo_unlock", file=sys.stderr)
+        sys.exit(1)
+
+    if sys.stdin.isatty():
+        passcode_unlock(stop_round)
+    else:
+        piped_beacon_unlock(stop_round, read_file(PUBKEY_FILE))
+
+main()

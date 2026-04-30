@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Focus Guard Unlock</title>
+  <style>
+    body {
+      font-family: monospace;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      background: #111;
+      color: #eee;
+    }
+    h2 { font-size: 1.1em; color: #aaa; margin-bottom: 0.3em; }
+    #code {
+      font-size: 4em;
+      letter-spacing: 0.25em;
+      color: #a3e8a3;
+      margin: 0.3em 0;
+    }
+    #status { color: #aaa; font-size: 0.9em; }
+    #error  { color: #e88; font-size: 0.9em; display: none; }
+  </style>
+</head>
+<body>
+  <h2>focus_guard unlock</h2>
+  <div id="code"></div>
+  <div id="status">Fetching beacon...</div>
+  <div id="error"></div>
+
+  <script type="module">
+    const show = m => document.getElementById('status').textContent = m;
+    const err  = m => {
+      const e = document.getElementById('error');
+      e.style.display = 'block';
+      e.textContent = m;
+      show('');
+    };
+    const hexToBytes = h => Uint8Array.from(h.match(/.{1,2}/g).map(b => parseInt(b, 16)));
+
+    const CHAIN = '52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971';
+    const p     = new URLSearchParams(location.search);
+    const round = parseInt(p.get('r'));
+    const ctHex = p.get('ct');
+
+    if (!round || !ctHex) {
+      err('Missing parameters. Scan the QR from your terminal.');
+      throw new Error('missing params');
+    }
+
+    show(`Waiting for beacon round ${round}...`);
+
+    let beacon;
+    for (let attempt = 0; attempt < 120; attempt++) {
+      try {
+        const res = await fetch(`https://api.drand.sh/${CHAIN}/public/${round}`);
+        if (res.ok) { beacon = await res.json(); break; }
+      } catch (_) {}
+      await new Promise(r => setTimeout(r, 3000));
+      show(`Round ${round} not yet published — retrying (${attempt + 1}/120)...`);
+    }
+    if (!beacon) {
+      err('Beacon round not available. Is it past the unlock time yet?');
+      throw new Error('no beacon');
+    }
+
+    show('Decrypting...');
+
+    const { decryptOnG2 } = await import('https://esm.sh/tlock-js@0.9.0/crypto/ibe');
+
+    // bls-unchained-g1-rfc9380 (drand quicknet): U is G2 compressed (96 bytes),
+    // V and W are each msg.length bytes. Body layout: U || V || W.
+    const ct = hexToBytes(ctHex);
+    const U_LEN = 96;
+    if (ct.length < U_LEN + 2 || ((ct.length - U_LEN) % 2) !== 0) {
+      err('Malformed ciphertext.'); throw new Error('bad ct');
+    }
+    const U = ct.slice(0, U_LEN);
+    const rest = ct.slice(U_LEN);
+    const half = rest.length / 2;
+    const V = rest.slice(0, half);
+    const W = rest.slice(half);
+
+    const sig = hexToBytes(beacon.signature);
+    const msg = await decryptOnG2(sig, { U, V, W });
+
+    const code = Array.from(msg)
+      .map(b => b.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase();
+
+    document.getElementById('code').textContent = code;
+    show('Type this code on your computer to unlock.');
+  </script>
+</body>
+</html>

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Offline-friendly unlock-QR display.
+#
+# Runnable by ANY user with no sudo: the inputs are the drand round number and
+# a tlock ciphertext, neither of which are secrets. The phone is what fetches
+# the beacon and decrypts the passcode — useful when the dev machine has no
+# internet but the phone has cell service.
+set -e
+SESSION_DIR=/var/lib/focus_guard/session
+URL_BASE="https://morganrivers.nfshost.com/unlock.html"
+
+if [ ! -r "$SESSION_DIR/round" ] || [ ! -r "$SESSION_DIR/ct" ]; then
+    echo "No active focus session (or session was started in system-clock mode)." >&2
+    echo "Expected: $SESSION_DIR/{round,ct}" >&2
+    exit 1
+fi
+
+ROUND=$(cat "$SESSION_DIR/round")
+CT=$(cat "$SESSION_DIR/ct")
+
+if ! [[ "$ROUND" =~ ^[0-9]+$ ]] || [ "$ROUND" -lt 1 ]; then
+    echo "Stored round is invalid: $ROUND" >&2
+    exit 1
+fi
+if ! [[ "$CT" =~ ^[0-9a-fA-F]+$ ]]; then
+    echo "Stored ciphertext is not hex." >&2
+    exit 1
+fi
+
+URL="${URL_BASE}?r=${ROUND}&ct=${CT}"
+
+echo "focus_guard unlock — scan with phone:"
+echo
+if command -v qrencode >/dev/null 2>&1; then
+    qrencode -t UTF8 -o - "$URL"
+else
+    echo "(qrencode not installed — type the URL into your phone manually)"
+fi
+echo
+echo "Round: $ROUND"
+echo "URL:   $URL"
+echo
+echo "Phone fetches the beacon and decrypts the passcode."
+echo "Then on this machine: sudo focus_sudo_unlock_offline"

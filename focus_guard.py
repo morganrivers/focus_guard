@@ -1,0 +1,615 @@
+#!/usr/bin/env python3
+"""Focus guard: CLIP screenshot check + drand tlock stop signal + backdoor."""
+
+import argparse
+import subprocess
+import tempfile
+import time
+import sys
+import os
+import json
+import re
+from datetime import datetime, date
+import requests
+import pytesseract
+from PIL import Image
+from sentence_transformers import SentenceTransformer, util
+
+# --- Config ---
+PROJECT_DIR = "/home/dmrivers/Code/focus_guard"
+LEARNING_MODE = True          # True: ask via zenity when off-task; False: just use saved list
+KNOWN_TITLES_FILE = "/home/dmrivers/Code/focus_guard/known_titles.json"
+ZENITY_TITLE_BUDGET = 3       # max unique window titles to ask about per session (non-rolling mode)
+ROLLING_ALLOWANCE = True      # True: token-bucket allowances; False: fixed ZENITY_TITLE_BUDGET
+ALLOWANCE_MAX = 3             # max allowances held at once
+ALLOWANCE_EARN_MINUTES = 10   # on-task minutes needed to earn +1 allowance
+
+ON_TASK_LABELS = [
+    "content on screen relating to forecasting or statistical models",
+    "presentation or slide editor open on screen",
+    "programming work related to forecasting",
+    "content relating to writing a thesis",
+]
+OFF_TASK_LABELS = [
+    "programming work unrelated to forecasting",
+    "social media feed or news website",
+    "video streaming or entertainment website",
+    "online shopping website",
+    "idle desktop with no active work",
+    "chat or messaging application",
+    "video game",
+]
+CHECK_INTERVAL = 15
+DRAND_CHECK_INTERVAL = 30
+BACKDOOR_FILE = "/tmp/focus_guard_stop"
+BAR_FILE = "/tmp/i3_focus"
+
+DRAND_API = "https://api.drand.sh"
+CHAIN_HASH = "52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"
+
+# drand quicknet chain parameters — stable, public constants. Hardcoded so session
+# start doesn't need network. Verify with: curl https://api.drand.sh/$CHAIN_HASH/info
+QUICKNET_PERIOD = 3
+QUICKNET_GENESIS_TIME = 1692803367
+QUICKNET_PUBKEY = (
+    "83cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c"
+    "8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb"
+    "5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a"
+)
+
+def log(msg: str):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+# --- Known titles ---
+
+def load_known_titles() -> list[str]:
+    try:
+        with open(KNOWN_TITLES_FILE) as f:
+            return json.load(f).get("on_task", [])
+    except Exception:
+        return []
+
+def save_known_title(title: str):
+    try:
+        try:
+            with open(KNOWN_TITLES_FILE) as f:
+                data = json.load(f)
+        except Exception:
+            data = {"on_task": []}
+        if title not in data["on_task"]:
+            data["on_task"].append(title)
+        with open(KNOWN_TITLES_FILE, "w") as f:
+            json.dump(data, f, indent=2)
+    except Exception as e:
+        log(f"KNOWN TITLES SAVE ERROR — {e}")
+
+def ask_user(window_title: str) -> bool | None:
+    # notify-send --action buttons don't work in this desktop env — always use zenity.
+    return _ask_zenity(window_title)
+
+def _ask_zenity(window_title: str) -> bool | None:
+    try:
+        result = subprocess.run(
+            ["sudo", "-u", "dmrivers", "/usr/local/bin/focus_zenity", window_title],
+            capture_output=True, text=True, timeout=30,
+        )
+        if result.returncode == 0:
+            return True
+        if result.returncode == 1:
+            return False
+        return None  # timeout (rc=5) or error
+    except Exception as e:
+        log(f"ZENITY ERROR — {e}")
+        return None
+
+# --- drand ---
+
+def round_for_time(target: datetime) -> int:
+    delta = target.timestamp() - QUICKNET_GENESIS_TIME
+    return max(1, int(delta / QUICKNET_PERIOD) + 1)
+
+def round_published(round_number: int) -> bool:
+    try:
+        r = requests.get(f"{DRAND_API}/{CHAIN_HASH}/public/{round_number}", timeout=10)
+        return r.status_code == 200
+    except Exception as e:
+        log(f"drand check error: {e}")
+        return False
+
+# --- Model ---
+
+MODEL = "clip"  # "clip" or "smolvlm"
+
+_LABEL_EMBS = None  # precomputed at startup for CLIP
+
+def load_model():
+    global _LABEL_EMBS
+    if MODEL == "clip":
+        m = SentenceTransformer("clip-ViT-B-32")
+        _LABEL_EMBS = m.encode(ON_TASK_LABELS + OFF_TASK_LABELS, convert_to_tensor=True)
+        return m
+    import torch
+    from transformers import AutoProcessor, AutoModelForImageTextToText
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    processor = AutoProcessor.from_pretrained("HuggingFaceTB/SmolVLM-256M-Instruct")
+    vlm = AutoModelForImageTextToText.from_pretrained(
+        "HuggingFaceTB/SmolVLM-256M-Instruct",
+        dtype=torch.float16 if device == "cuda" else torch.float32,
+    ).to(device).eval()
+    return (processor, vlm, device)
+
+def get_active_window_title() -> str:
+    try:
+        result = subprocess.run(
+            ["xdotool", "getactivewindow", "getwindowname"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return result.stdout.strip()
+    except Exception:
+        return ""
+
+def get_active_window_pid() -> int | None:
+    try:
+        result = subprocess.run(
+            ["xdotool", "getactivewindow", "getwindowpid"],
+            capture_output=True, text=True, timeout=5,
+        )
+        pid = int(result.stdout.strip())
+        return pid if pid >= 100 else None
+    except Exception:
+        return None
+
+def take_screenshot(path: str) -> str:
+    """Takes screenshot of the active window; returns its title."""
+    title = get_active_window_title()
+    subprocess.run(["scrot", "-u", path], check=True)
+    return title
+
+def check_on_task(model, image_path: str, window_title: str = "") -> tuple[bool, float, list]:
+    if MODEL == "clip":
+        return _check_on_task_clip(model, image_path, window_title)
+    return _check_on_task_smolvlm(model, image_path)
+
+_STOPWORDS = {
+    "the", "a", "an", "and", "or", "of", "to", "in", "is", "it", "that",
+    "this", "for", "on", "with", "as", "at", "by", "be", "are", "was",
+    "from", "has", "have", "not", "but", "its", "if", "so", "do", "we",
+    "you", "i", "my", "your", "their", "our", "he", "she", "they", "his",
+}
+
+_OCR_CONFIG = "--oem 1 --psm 11"  # LSTM only, sparse text — fastest useful mode
+
+def _ocr_text(image_path: str) -> str:
+    try:
+        img = Image.open(image_path).convert("L")  # grayscale
+        raw = pytesseract.image_to_string(img, config=_OCR_CONFIG)
+        words = re.findall(r"[a-zA-Z]{3,}", raw)
+        seen = set()
+        unique = []
+        for w in words:
+            lw = w.lower()
+            if lw not in _STOPWORDS and lw not in seen:
+                seen.add(lw)
+                unique.append(w)
+        return " ".join(unique[:60])
+    except Exception:
+        return ""
+
+def _check_on_task_clip(model, image_path: str, window_title: str = "") -> tuple[bool, float, list]:
+    img = Image.open(image_path).convert("RGB")
+    img_emb = model.encode(img, convert_to_tensor=True)
+
+    ocr_text = _ocr_text(image_path)
+    text_signal = " ".join(p for p in [window_title, ocr_text] if p)
+    if text_signal:
+        text_emb = model.encode(text_signal, convert_to_tensor=True)
+        combined = 0.5 * img_emb + 0.5 * text_emb
+        combined = combined / combined.norm()
+    else:
+        combined = img_emb
+
+    all_labels = ON_TASK_LABELS + OFF_TASK_LABELS
+    scores = util.cos_sim(combined, _LABEL_EMBS)[0].tolist()
+    labeled = list(zip(all_labels, scores))
+    best_on = max(scores[:len(ON_TASK_LABELS)])
+    best_off = max(scores[len(ON_TASK_LABELS):])
+    return best_on > best_off, best_on - best_off, labeled
+
+def _check_on_task_smolvlm(model_tuple, image_path: str) -> tuple[bool, float, list]:
+    import torch
+    processor, vlm, device = model_tuple
+    img = Image.open(image_path).convert("RGB")
+    on_labels_str = "\n".join(f"- {l}" for l in ON_TASK_LABELS)
+    off_labels_str = "\n".join(f"- {l}" for l in OFF_TASK_LABELS)
+    prompt_text = (
+        "Look at this screenshot carefully.\n"
+        f"On-task activities:\n{on_labels_str}\n\n"
+        f"Off-task activities:\n{off_labels_str}\n\n"
+        "Is the screen showing on-task or off-task activity? "
+        "Reply with only 'on-task' or 'off-task'."
+    )
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
+    prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
+    inputs = processor(text=prompt, images=[img], return_tensors="pt").to(device)
+    with torch.no_grad():
+        output_ids = vlm.generate(**inputs, max_new_tokens=10, do_sample=False)
+    new_tokens = output_ids[0][inputs["input_ids"].shape[1]:]
+    response = processor.decode(new_tokens, skip_special_tokens=True).strip().lower()
+    on_task = response.startswith("on")
+    return on_task, 0.0, [(f"vlm: {response}", 1.0)]
+
+# --- actions ---
+
+def notify(title: str, message: str):
+    log(f"NOTIFY — sending: title={title!r} message={message!r}")
+    result = subprocess.run([
+        "sudo", "-u", "dmrivers", "/usr/local/bin/focus_notify", "-u", "critical", "-t", "4000", title, message,
+    ], capture_output=True, text=True)
+    if result.returncode != 0:
+        log(f"NOTIFY ERROR — exit={result.returncode} stderr={result.stderr.strip()!r}")
+    else:
+        log(f"NOTIFY OK — exit=0")
+
+def get_session_id() -> str:
+    r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True)
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[2] == "dmrivers":
+            log(f"SESSION — found session {parts[0]} for dmrivers")
+            return parts[0]
+    log("SESSION — no session found for dmrivers!")
+    return ""
+
+def lock_screen():
+    log("LOCK — sleeping 4s then locking screen...")
+    time.sleep(4)
+    session = get_session_id()
+    if session:
+        result = subprocess.run(["sudo", "loginctl", "lock-session", session], capture_output=True, text=True)
+        log(f"LOCK — loginctl exit={result.returncode} stderr={result.stderr.strip()!r}")
+    else:
+        log("LOCK — skipped, no session found")
+
+def kill_window(pid: int):
+    log(f"VIOLENT — killing PID {pid}...")
+    result = subprocess.run(
+        ["sudo", "/usr/local/bin/focus_kill_window", str(pid)],
+        capture_output=True, text=True,
+    )
+    if result.returncode == 0:
+        log(f"VIOLENT — killed PID {pid}")
+    else:
+        log(f"VIOLENT — kill failed (exit {result.returncode}): {result.stderr.strip()!r}, falling back to lock")
+        lock_screen()
+
+def bar_write(intervals_on: int, intervals_off: int, start_time: datetime, stop_time: datetime, violent: bool = False):
+    on_min = intervals_on * CHECK_INTERVAL / 60
+    off_min = intervals_off * CHECK_INTERVAL / 60
+    now = datetime.now()
+    total_sec = (stop_time - start_time).total_seconds()
+    elapsed_sec = (now - start_time).total_seconds()
+    pct = max(0.0, min(1.0, elapsed_sec / total_sec)) if total_sec > 0 else 0.0
+    remaining_min = max(0.0, (stop_time - now).total_seconds() / 60)
+    bar_width = 8
+    filled = round(pct * bar_width)
+    bar = "█" * filled + "░" * (bar_width - filled)
+    label = "focus†" if violent else "focus"
+    text = f"#a3be8c|{label}: {bar} {pct*100:.0f}% on={on_min:.1f}m off={off_min:.1f}m {remaining_min:.0f}m left"
+    try:
+        with open(BAR_FILE, "w") as f:
+            f.write(text)
+        log(f"BAR — {text}")
+    except OSError as e:
+        log(f"BAR ERROR — {e}")
+
+def bar_clear():
+    try:
+        os.unlink(BAR_FILE)
+    except OSError:
+        pass
+
+def lock_project():
+    log("PROJECT — locking (chown to focusguard)...")
+    subprocess.run(["sudo", "/usr/local/bin/focus_lock"], check=False)
+    log("PROJECT — locked")
+
+def unlock_project():
+    log("PROJECT — unlocking (chown to dmrivers)...")
+    subprocess.run(["sudo", "/usr/local/bin/focus_unlock"], check=False)
+    log("PROJECT — unlocked")
+
+def lock_sudo(stop_round: int, stop_ts: int, pubkey_hex: str = "") -> bool:
+    log(f"SUDO — locking (drand round {stop_round}, stop_ts {stop_ts})...")
+    result = subprocess.run(
+        ["sudo", "/usr/local/bin/focus_sudo_lock", str(stop_round), str(stop_ts), pubkey_hex],
+        check=False,
+    )
+    if result.returncode == 0:
+        log("SUDO — locked")
+        return True
+    log(f"SUDO — lock failed (exit {result.returncode}), continuing without sudo lock")
+    return False
+
+def unlock_sudo():
+    log("SUDO — checking beacon/clock for unlock...")
+    subprocess.run(["sudo", "/usr/local/bin/focus_sudo_unlock"], check=False)
+
+def unlock_sudo_backdoor():
+    log("SUDO — backdoor unlock (unconditional)...")
+    subprocess.run(["sudo", "/usr/local/bin/focus_sudo_unlock_backdoor"], check=False)
+
+# --- main ---
+
+def _format_duration(seconds: float) -> str:
+    total_min = round(seconds / 60)
+    if total_min < 60:
+        return f"{total_min} minutes"
+    h, m = divmod(total_min, 60)
+    return f"{h} hours" if m == 0 else f"{h} hours {m} minutes"
+
+def violent_confirmation(remaining_seconds: float):
+    if remaining_seconds <= 600:
+        return
+    if not sys.stdin.isatty():
+        log("VIOLENT — no tty, skipping confirmation")
+        return
+    duration_str = _format_duration(remaining_seconds)
+    expected = f"understood {duration_str}"
+    print(f"\n  *** VIOLENT mode: off-task windows will be KILLED, not locked ***")
+    print(f"  Session length: {duration_str}")
+    print(f'  Type exactly to confirm: {expected}')
+    while True:
+        try:
+            response = input("  > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nAborted.")
+            sys.exit(1)
+        if response == expected:
+            print()
+            break
+        print(f"  Expected exactly: {expected!r}")
+
+def parse_stop_time(s: str) -> datetime:
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            t = datetime.strptime(s, fmt)
+            return datetime.combine(date.today(), t.time())
+        except ValueError:
+            continue
+    return datetime.fromisoformat(s)
+
+def main():
+    parser = argparse.ArgumentParser(description="Focus Guard")
+    parser.add_argument("stop_time", nargs="?", help="Stop time (HH:MM)")
+    parser.add_argument("--violent", action="store_true", help="Kill off-task window process instead of locking screen")
+    parser.add_argument("--allowances", type=int, default=None, metavar="N", help="Override max allowances (default: ALLOWANCE_MAX in config)")
+    args = parser.parse_args()
+
+    raw = args.stop_time or os.environ.get("FOCUS_STOP_TIME")
+    violent = args.violent
+
+    global ALLOWANCE_MAX
+    if args.allowances is not None:
+        ALLOWANCE_MAX = args.allowances
+
+    if not raw:
+        print("Usage: focus_guard.py HH:MM  (e.g. 17:00)")
+        print(f"Backdoor: touch {BACKDOOR_FILE}")
+        sys.exit(1)
+
+    stop_time = parse_stop_time(raw)
+    remaining_preview = (stop_time - datetime.now()).total_seconds()
+
+    if violent:
+        violent_confirmation(remaining_preview)
+
+    try:
+        with open(BAR_FILE, "w") as f:
+            f.write("#ebcb8b|AI loading...")
+    except OSError:
+        pass
+
+    print(f"PID: {os.getpid()}", flush=True)
+    print(f"Loading {MODEL}...", flush=True)
+    model = load_model()
+    print(f"{MODEL} loaded.", flush=True)
+
+    use_system_time = os.environ.get("FOCUS_USE_SYSTEM_TIME", "").lower() in ("1", "true", "yes")
+
+    stop_round = 0
+    if use_system_time:
+        print(f"Stop mode:    system clock (forced via FOCUS_USE_SYSTEM_TIME)", flush=True)
+    else:
+        stop_round = round_for_time(stop_time)
+        print(f"Stop round:   {stop_round} (drand quicknet, hardcoded constants)", flush=True)
+
+    notify("Focus Guard", f"Session started — ends at {stop_time.strftime('%H:%M:%S')}")
+
+    print(f"Stop time:    {stop_time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    print(f"Current time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
+    remaining = (stop_time - datetime.now()).total_seconds()
+    print(f"Remaining:    {remaining:.0f}s ({remaining/60:.1f}m)", flush=True)
+    print(f"Backdoor:     touch {BACKDOOR_FILE}", flush=True)
+    print(f"Check interval: {CHECK_INTERVAL}s {MODEL}", flush=True)
+    if ROLLING_ALLOWANCE:
+        print(f"Allowances:   {ALLOWANCE_MAX} max, earn +1 per {ALLOWANCE_EARN_MINUTES}m on-task\n", flush=True)
+
+    lock_project()
+    sudo_locked = False
+    if not use_system_time:
+        sudo_locked = lock_sudo(stop_round, int(stop_time.timestamp()), QUICKNET_PUBKEY)
+        if not sudo_locked:
+            # Encryption failed (node missing, tlock lib broken, etc.) — degrade to
+            # system-time mode so the session still runs.
+            log("DRAND — encryption setup failed, falling back to system-time mode")
+            notify("Focus Guard", "tlock unavailable — using system clock for this session")
+            use_system_time = True
+            stop_round = 0
+            sudo_locked = lock_sudo(0, int(stop_time.timestamp()))
+        else:
+            # If service restarted after a reboot, the stored round may differ from what we
+            # computed from today's env-file stop time — prefer the stored one.
+            try:
+                stored_round = int(open("/etc/focus_guard_stop_round").read().strip())
+                if stored_round > 0 and stored_round != stop_round:
+                    log(f"DRAND — using stored round {stored_round} (computed {stop_round} from env stop time)")
+                    stop_round = stored_round
+            except Exception:
+                pass
+    else:
+        sudo_locked = lock_sudo(0, int(stop_time.timestamp()))
+
+    start_time = datetime.now()
+    last_clip_check = 0
+    last_drand_check = 0
+    intervals_on = 0
+    intervals_off = 0
+    check_count = 0
+    # Zenity budget tracking
+    asked_titles: set[str] = set()       # for fixed-budget mode
+    allowances = ALLOWANCE_MAX            # for rolling mode
+    on_task_intervals_since_earned = 0   # for rolling mode
+    backdoor_triggered = False
+
+    try:
+        while True:
+            now = time.time()
+
+            if os.path.exists(BACKDOOR_FILE):
+                log("Backdoor file detected — exiting.")
+                try:
+                    os.remove(BACKDOOR_FILE)
+                except OSError:
+                    pass
+                backdoor_triggered = True
+                break
+
+            # Stop condition
+            if use_system_time:
+                if datetime.now() >= stop_time:
+                    log("System clock — session over")
+                    notify("Focus Guard", "Time's up!")
+                    break
+            elif now - last_drand_check >= DRAND_CHECK_INTERVAL:
+                last_drand_check = now
+                log(f"DRAND — checking round {stop_round}...")
+                if round_published(stop_round):
+                    log(f"DRAND — round {stop_round} published, session over")
+                    notify("Focus Guard", "Time's up!")
+                    break
+                else:
+                    remaining = max(0, stop_time.timestamp() - time.time())
+                    log(f"DRAND — round not yet published, {remaining:.0f}s remaining")
+
+            if now - last_clip_check >= CHECK_INTERVAL:
+                check_count += 1
+                log(f"{MODEL.upper()} — check #{check_count} starting screenshot...")
+                with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as f:
+                    path = f.name
+                try:
+                    win_title = take_screenshot(path)
+                    window_pid = get_active_window_pid() if violent else None
+                    log(f"WINDOW — {win_title!r}  pid={window_pid}")
+
+                    # Green-light: known on-task title skips CLIP entirely
+                    known_titles = load_known_titles()
+                    if win_title and win_title in known_titles:
+                        log(f"KNOWN TITLE — green-lit, skipping CLIP")
+                        on_task, margin, labeled = True, 1.0, [("known on-task title", 1.0)]
+                    else:
+                        if MODEL == "clip":
+                            ocr = _ocr_text(path)
+                            log(f"OCR — {len(ocr)} chars: {ocr[:120]!r}")
+                        log(f"{MODEL.upper()} — running inference...")
+                        on_task, margin, labeled = check_on_task(model, path, window_title=win_title)
+
+                        if not on_task and LEARNING_MODE and win_title:
+                            if ROLLING_ALLOWANCE:
+                                can_ask = allowances > 0
+                                if can_ask:
+                                    log(f"ZENITY — asking about {win_title!r} (allowances: {allowances}/{ALLOWANCE_MAX})")
+                                else:
+                                    log(f"ZENITY — no allowances left, off-task")
+                            else:
+                                can_ask = win_title not in asked_titles and len(asked_titles) < ZENITY_TITLE_BUDGET
+                                if can_ask:
+                                    asked_titles.add(win_title)
+                                    log(f"ZENITY — asking about {win_title!r} ({len(asked_titles)}/{ZENITY_TITLE_BUDGET})")
+                                elif win_title in asked_titles:
+                                    log(f"ZENITY — already asked about {win_title!r}, off-task")
+                                else:
+                                    log(f"ZENITY — budget exhausted ({ZENITY_TITLE_BUDGET} titles), off-task")
+
+                            if can_ask:
+                                user_says = ask_user(win_title)
+                                if user_says is True:
+                                    if ROLLING_ALLOWANCE:
+                                        allowances -= 1
+                                        log(f"ALLOWANCE — used 1 (override), now {allowances}/{ALLOWANCE_MAX}")
+                                    save_known_title(win_title)
+                                    log(f"LEARNED — '{win_title}' added to on-task list")
+                                    on_task = True
+                                elif user_says is None:
+                                    log("ZENITY — timed out, treating as off-task")
+                                else:
+                                    log("ZENITY — user confirmed off-task")
+
+                    if on_task:
+                        intervals_on += 1
+                        if ROLLING_ALLOWANCE and allowances < ALLOWANCE_MAX:
+                            on_task_intervals_since_earned += 1
+                            earn_after = int(ALLOWANCE_EARN_MINUTES * 60 / CHECK_INTERVAL)
+                            if on_task_intervals_since_earned >= earn_after:
+                                allowances += 1
+                                on_task_intervals_since_earned = 0
+                                log(f"ALLOWANCE — earned +1, now {allowances}/{ALLOWANCE_MAX}")
+                    else:
+                        intervals_off += 1
+
+                    allowance_str = f"  allowances={allowances}/{ALLOWANCE_MAX}" if ROLLING_ALLOWANCE else ""
+                    status = "ON TASK ✓" if on_task else "OFF TASK ✗"
+                    log(f"{MODEL.upper()} — {status}  margin={margin:+.4f}  checks={check_count}  on={intervals_on}  off={intervals_off}{allowance_str}")
+                    log(f"{MODEL.upper()} — scores:")
+                    for label, score in sorted(labeled, key=lambda x: -x[1]):
+                        if label in ON_TASK_LABELS:
+                            tag = "(ON) "
+                        elif label in OFF_TASK_LABELS:
+                            tag = "(OFF)"
+                        else:
+                            tag = "     "
+                        log(f"         {tag} {score:.4f}  {label}")
+
+                    bar_write(intervals_on, intervals_off, start_time, stop_time, violent)
+
+                    if not on_task:
+                        if violent and window_pid:
+                            notify("Focus Guard", f"Off-task — killing window (PID {window_pid}) in 4s...")
+                            time.sleep(4)
+                            kill_window(window_pid)
+                        else:
+                            notify("Focus Guard", "Get back to work — locking in 4s...")
+                            lock_screen()
+                except Exception as e:
+                    log(f"{MODEL.upper()} ERROR — {e}")
+                    import traceback
+                    traceback.print_exc()
+                finally:
+                    last_clip_check = time.time()
+
+            # Poll for the backdoor file frequently so `touch /tmp/focus_guard_stop`
+            # is noticed within ~0.5s instead of waiting for the next loop iteration.
+            for _ in range(10):  # ~5s total in 0.5s chunks
+                if os.path.exists(BACKDOOR_FILE):
+                    break
+                time.sleep(0.5)
+    finally:
+        bar_clear()
+        unlock_project()
+        if sudo_locked:
+            if backdoor_triggered:
+                unlock_sudo_backdoor()
+            else:
+                unlock_sudo()
+
+if __name__ == "__main__":
+    main()

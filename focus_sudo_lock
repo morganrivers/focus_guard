@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -e
+STOP_ROUND="${1:-0}"
+STOP_TS="${2:-0}"
+PUBKEY="${3:-}"
+
+# Idempotent: if a session is already locked, don't overwrite the stored round.
+# This prevents a service restart from resetting the deadline to today's env-file time.
+if [ -f /etc/focus_guard_stop_round ]; then
+    EXISTING=$(cat /etc/focus_guard_stop_round 2>/dev/null)
+    if [ "$EXISTING" != "0" ] && [ -n "$EXISTING" ]; then
+        echo "Focus session already locked (round $EXISTING). Not overwriting."
+        exit 0
+    fi
+fi
+
+echo "$STOP_ROUND" > /etc/focus_guard_stop_round
+echo "$STOP_TS"    > /etc/focus_guard_stop_ts
+chmod 644 /etc/focus_guard_stop_round /etc/focus_guard_stop_ts
+
+if [ -n "$PUBKEY" ]; then
+    echo "$PUBKEY" > /etc/focus_guard_pubkey
+    chmod 644 /etc/focus_guard_pubkey
+fi
+
+gpasswd -d dmrivers sudo 2>/dev/null || true
+cat > /etc/sudoers.d/dmrivers_focus << 'SUDOEOF'
+dmrivers ALL=(root) NOPASSWD: /usr/local/bin/focus_sudo_unlock
+dmrivers ALL=(root) NOPASSWD: /usr/local/bin/focus_sudo_unlock_offline
+SUDOEOF
+chmod 440 /etc/sudoers.d/dmrivers_focus
+
+# In drand mode, encryption must succeed — without it there's no offline-unlock path.
+# Fail loud so the caller can fall back to system-time mode and retry.
+if [ "$STOP_ROUND" != "0" ] && [ -n "$PUBKEY" ]; then
+    if ! /usr/local/bin/focus_session_init "$STOP_ROUND" "$PUBKEY"; then
+        echo "focus_session_init failed — rolling back drand-mode lock." >&2
+        rm -f /etc/focus_guard_stop_round /etc/focus_guard_stop_ts /etc/focus_guard_pubkey
+        rm -f /etc/sudoers.d/dmrivers_focus
+        exit 2
+    fi
+fi

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Hand the project tree to focusguard for the duration of a focus session.
+# Called via sudo by focus_guard.py's lock_project(). Args are ignored — the
+# path is fixed here so the matching sudoers rule doesn't have to whitelist
+# arguments containing colons.
+set -e
+chown -R focusguard:focusguard /home/dmrivers/Code/focus_guard

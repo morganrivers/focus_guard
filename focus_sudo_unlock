@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -e
+ROUND_FILE=/etc/focus_guard_stop_round
+TS_FILE=/etc/focus_guard_stop_ts
+CHAIN_HASH="52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971"
+
+if [ ! -f "$ROUND_FILE" ] && [ ! -f "$TS_FILE" ]; then
+    echo "No active focus session." >&2
+    exit 1
+fi
+
+unlocked=0
+
+if [ -f "$ROUND_FILE" ]; then
+    STOP_ROUND=$(cat "$ROUND_FILE")
+    if [ "$STOP_ROUND" != "0" ]; then
+        HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            "https://api.drand.sh/${CHAIN_HASH}/public/${STOP_ROUND}")
+        if [ "$HTTP_STATUS" = "200" ]; then
+            echo "Beacon confirmed round $STOP_ROUND — unlocking sudo."
+            unlocked=1
+        else
+            echo "Beacon: round $STOP_ROUND not yet published (HTTP $HTTP_STATUS)." >&2
+        fi
+    fi
+fi
+
+if [ "$unlocked" = "0" ] && [ -f "$TS_FILE" ]; then
+    STOP_TS=$(cat "$TS_FILE")
+    NOW=$(date +%s)
+    if [ "$STOP_TS" != "0" ] && [ "$NOW" -ge "$STOP_TS" ]; then
+        echo "System clock past stop time — unlocking sudo."
+        unlocked=1
+    else
+        echo "Clock: stop time not yet reached." >&2
+    fi
+fi
+
+if [ "$unlocked" = "1" ]; then
+    rm -f "$ROUND_FILE" "$TS_FILE" /etc/focus_guard_pubkey
+    rm -f /etc/sudoers.d/dmrivers_focus
+    rm -rf /var/lib/focus_guard/session
+    gpasswd -a dmrivers sudo
+else
+    echo "Session not over yet." >&2
+    exit 1
+fi

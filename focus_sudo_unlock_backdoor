@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -e
+rm -f /etc/focus_guard_stop_round /etc/focus_guard_stop_ts /etc/focus_guard_pubkey
+rm -f /etc/sudoers.d/dmrivers_focus
+rm -rf /var/lib/focus_guard/session
+getent group sudo | grep -q dmrivers || gpasswd -a dmrivers sudo
+echo "Backdoor unlock: sudo restored."

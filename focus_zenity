@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Pinned zenity dialog for focus_guard.py's off-task prompt. Argv: $1 = window
+# title — passed only as --text= data, never as a flag, so focusguard can't
+# steer this into running a different zenity dialog (e.g. --text-info to leak
+# files dmrivers can read). Exit codes match zenity: 0=Yes, 1=No, 5=timeout.
+set -u
+if [ "$#" -ne 1 ]; then
+    echo "focus_zenity: expected exactly one arg (window title)" >&2
+    exit 2
+fi
+
+exec env \
+    DISPLAY=:0 \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \
+    /usr/bin/zenity --question \
+        --title="Focus Guard" \
+        --text="CLIP says off-task.
+
+Is this window on-task?
+
+$1" \
+        --ok-label="Yes (on-task)" \
+        --cancel-label="No (lock me)" \
+        --timeout=25

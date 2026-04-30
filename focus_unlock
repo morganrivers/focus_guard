@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Restore the project tree to dmrivers when a focus session ends.
+# See focus_lock for why the path is hardcoded.
+set -e
+chown -R dmrivers:dmrivers /home/dmrivers/Code/focus_guard

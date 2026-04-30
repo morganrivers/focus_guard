@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Generate a random unlock passcode, encrypt it for the stop round with tlock,
+# and persist both. Called once at session start by focus_sudo_lock.
+#
+# Outputs (all under /var/lib/focus_guard/session/):
+#   passcode  — 8 hex chars, mode 600 (root-only)
+#   ct        — tlock ciphertext hex, mode 644 (world-readable; not a secret)
+#   round     — drand round number, mode 644
+set -e
+STOP_ROUND="${1:-0}"
+PUBKEY="${2:-}"
+SESSION_DIR=/var/lib/focus_guard/session
+TLOCK_LIB=/usr/local/lib/focus_guard
+
+if [ "$STOP_ROUND" = "0" ] || [ -z "$PUBKEY" ]; then
+    echo "focus_session_init: need round + pubkey" >&2
+    exit 1
+fi
+
+if [ -f "$SESSION_DIR/passcode" ]; then
+    echo "Session already initialized — keeping existing passcode."
+    exit 0
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+    echo "focus_session_init: node not on PATH — install nodejs." >&2
+    exit 1
+fi
+
+if [ ! -f "$TLOCK_LIB/tlock_encrypt.js" ] || [ ! -d "$TLOCK_LIB/node_modules" ]; then
+    echo "focus_session_init: $TLOCK_LIB not populated — re-run install_focus_guard.sh." >&2
+    exit 1
+fi
+
+mkdir -p "$SESSION_DIR"
+chown root:root "$SESSION_DIR"
+chmod 711 "$SESSION_DIR"
+
+PASSCODE=$(head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')
+CT=$(node "$TLOCK_LIB/tlock_encrypt.js" "$STOP_ROUND" "$PUBKEY" "$PASSCODE")
+
+umask 077
+printf '%s\n' "$PASSCODE" > "$SESSION_DIR/passcode"
+umask 022
+printf '%s\n' "$CT"       > "$SESSION_DIR/ct"
+printf '%s\n' "$STOP_ROUND" > "$SESSION_DIR/round"
+
+chown root:root "$SESSION_DIR/passcode" "$SESSION_DIR/ct" "$SESSION_DIR/round"
+chmod 600 "$SESSION_DIR/passcode"
+chmod 644 "$SESSION_DIR/ct" "$SESSION_DIR/round"
+
+echo "Session passcode initialized for round $STOP_ROUND."
