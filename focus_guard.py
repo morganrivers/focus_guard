@@ -2,6 +2,7 @@
 """Focus guard: CLIP screenshot check + drand tlock stop signal + backdoor."""
 
 import argparse
+import pwd
 import subprocess
 import tempfile
 import time
@@ -10,15 +11,44 @@ import os
 import json
 import re
 from datetime import datetime, date
+import numpy as np
 import requests
 import pytesseract
 from PIL import Image
-from sentence_transformers import SentenceTransformer, util
+from fastembed import ImageEmbedding, TextEmbedding
+
+
+def _load_conf() -> dict:
+    cfg: dict = {}
+    path = os.environ.get("FOCUS_CONF", "/etc/focus_guard.conf")
+    if os.path.isfile(path):
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                cfg[k.strip()] = v.strip().strip('"').strip("'")
+    cfg.setdefault(
+        "FOCUS_USER",
+        os.environ.get("SUDO_USER") or pwd.getpwuid(os.geteuid()).pw_name,
+    )
+    cfg.setdefault("FOCUS_DIR", os.path.dirname(os.path.realpath(__file__)))
+    cfg.setdefault(
+        "FOCUS_UNLOCK_URL_BASE",
+        "https://morganrivers.nfshost.com/unlock.html",
+    )
+    cfg.setdefault("FOCUS_VENV", os.path.join(cfg["FOCUS_DIR"], ".venv"))
+    return cfg
+
+
+CFG = _load_conf()
 
 # --- Config ---
-PROJECT_DIR = "/home/dmrivers/Code/focus_guard"
+PROJECT_DIR = CFG["FOCUS_DIR"]
+DEV_USER = CFG["FOCUS_USER"]
 LEARNING_MODE = True          # True: ask via zenity when off-task; False: just use saved list
-KNOWN_TITLES_FILE = "/home/dmrivers/Code/focus_guard/known_titles.json"
+KNOWN_TITLES_FILE = os.path.join(PROJECT_DIR, "known_titles.json")
 ZENITY_TITLE_BUDGET = 3       # max unique window titles to ask about per session (non-rolling mode)
 ROLLING_ALLOWANCE = True      # True: token-bucket allowances; False: fixed ZENITY_TITLE_BUDGET
 ALLOWANCE_MAX = 3             # max allowances held at once
@@ -66,6 +96,8 @@ def load_known_titles() -> list[str]:
     try:
         with open(KNOWN_TITLES_FILE) as f:
             return json.load(f).get("on_task", [])
+    except FileNotFoundError:
+        return []
     except Exception:
         return []
 
@@ -90,7 +122,7 @@ def ask_user(window_title: str) -> bool | None:
 def _ask_zenity(window_title: str) -> bool | None:
     try:
         result = subprocess.run(
-            ["sudo", "-u", "dmrivers", "/usr/local/bin/focus_zenity", window_title],
+            ["sudo", "-u", DEV_USER, "/usr/local/bin/focus_zenity", window_title],
             capture_output=True, text=True, timeout=30,
         )
         if result.returncode == 0:
@@ -116,27 +148,37 @@ def round_published(round_number: int) -> bool:
         log(f"drand check error: {e}")
         return False
 
-# --- Model ---
+# --- Model (fastembed / ONNX CLIP) ---
 
-MODEL = "clip"  # "clip" or "smolvlm"
+CLIP_TEXT_MODEL = "Qdrant/clip-ViT-B-32-text"
+CLIP_VISION_MODEL = "Qdrant/clip-ViT-B-32-vision"
+MODELS_CACHE_DIR = os.path.join(PROJECT_DIR, "models")
 
-_LABEL_EMBS = None  # precomputed at startup for CLIP
+_LABEL_EMBS = None   # numpy array (N_labels, D), L2-normalized
+_TEXT_MODEL = None
+_VISION_MODEL = None
+
+
+def _l2_normalize(vec):
+    n = np.linalg.norm(vec)
+    return vec if n == 0 else (vec / n)
+
 
 def load_model():
-    global _LABEL_EMBS
-    if MODEL == "clip":
-        m = SentenceTransformer("clip-ViT-B-32")
-        _LABEL_EMBS = m.encode(ON_TASK_LABELS + OFF_TASK_LABELS, convert_to_tensor=True)
-        return m
-    import torch
-    from transformers import AutoProcessor, AutoModelForImageTextToText
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    processor = AutoProcessor.from_pretrained("HuggingFaceTB/SmolVLM-256M-Instruct")
-    vlm = AutoModelForImageTextToText.from_pretrained(
-        "HuggingFaceTB/SmolVLM-256M-Instruct",
-        dtype=torch.float16 if device == "cuda" else torch.float32,
-    ).to(device).eval()
-    return (processor, vlm, device)
+    """Load fastembed CLIP text + vision encoders and pre-compute label embeddings.
+
+    Returns a (text_model, vision_model) tuple kept for compatibility with the
+    existing call sites; module-level globals hold the embeddings.
+    """
+    global _LABEL_EMBS, _TEXT_MODEL, _VISION_MODEL
+    os.makedirs(MODELS_CACHE_DIR, exist_ok=True)
+    _TEXT_MODEL = TextEmbedding(model_name=CLIP_TEXT_MODEL, cache_dir=MODELS_CACHE_DIR)
+    _VISION_MODEL = ImageEmbedding(model_name=CLIP_VISION_MODEL, cache_dir=MODELS_CACHE_DIR)
+    label_vecs = list(_TEXT_MODEL.embed(ON_TASK_LABELS + OFF_TASK_LABELS))
+    arr = np.vstack([v.astype(np.float32) for v in label_vecs])
+    arr = arr / np.linalg.norm(arr, axis=1, keepdims=True)
+    _LABEL_EMBS = arr
+    return (_TEXT_MODEL, _VISION_MODEL)
 
 def get_active_window_title() -> str:
     try:
@@ -166,9 +208,7 @@ def take_screenshot(path: str) -> str:
     return title
 
 def check_on_task(model, image_path: str, window_title: str = "") -> tuple[bool, float, list]:
-    if MODEL == "clip":
-        return _check_on_task_clip(model, image_path, window_title)
-    return _check_on_task_smolvlm(model, image_path)
+    return _check_on_task_clip(model, image_path, window_title)
 
 _STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "to", "in", "is", "it", "that",
@@ -196,54 +236,33 @@ def _ocr_text(image_path: str) -> str:
         return ""
 
 def _check_on_task_clip(model, image_path: str, window_title: str = "") -> tuple[bool, float, list]:
-    img = Image.open(image_path).convert("RGB")
-    img_emb = model.encode(img, convert_to_tensor=True)
+    text_model, vision_model = model
+    img_emb = next(vision_model.embed([image_path])).astype(np.float32)
+    img_emb = _l2_normalize(img_emb)
 
     ocr_text = _ocr_text(image_path)
     text_signal = " ".join(p for p in [window_title, ocr_text] if p)
     if text_signal:
-        text_emb = model.encode(text_signal, convert_to_tensor=True)
-        combined = 0.5 * img_emb + 0.5 * text_emb
-        combined = combined / combined.norm()
+        text_emb = next(text_model.embed([text_signal])).astype(np.float32)
+        text_emb = _l2_normalize(text_emb)
+        combined = _l2_normalize(0.5 * img_emb + 0.5 * text_emb)
     else:
         combined = img_emb
 
+    # _LABEL_EMBS rows are pre-normalized, combined is normalized → dot = cosine.
+    scores = (_LABEL_EMBS @ combined).tolist()
     all_labels = ON_TASK_LABELS + OFF_TASK_LABELS
-    scores = util.cos_sim(combined, _LABEL_EMBS)[0].tolist()
     labeled = list(zip(all_labels, scores))
     best_on = max(scores[:len(ON_TASK_LABELS)])
     best_off = max(scores[len(ON_TASK_LABELS):])
     return best_on > best_off, best_on - best_off, labeled
-
-def _check_on_task_smolvlm(model_tuple, image_path: str) -> tuple[bool, float, list]:
-    import torch
-    processor, vlm, device = model_tuple
-    img = Image.open(image_path).convert("RGB")
-    on_labels_str = "\n".join(f"- {l}" for l in ON_TASK_LABELS)
-    off_labels_str = "\n".join(f"- {l}" for l in OFF_TASK_LABELS)
-    prompt_text = (
-        "Look at this screenshot carefully.\n"
-        f"On-task activities:\n{on_labels_str}\n\n"
-        f"Off-task activities:\n{off_labels_str}\n\n"
-        "Is the screen showing on-task or off-task activity? "
-        "Reply with only 'on-task' or 'off-task'."
-    )
-    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
-    prompt = processor.apply_chat_template(messages, add_generation_prompt=True)
-    inputs = processor(text=prompt, images=[img], return_tensors="pt").to(device)
-    with torch.no_grad():
-        output_ids = vlm.generate(**inputs, max_new_tokens=10, do_sample=False)
-    new_tokens = output_ids[0][inputs["input_ids"].shape[1]:]
-    response = processor.decode(new_tokens, skip_special_tokens=True).strip().lower()
-    on_task = response.startswith("on")
-    return on_task, 0.0, [(f"vlm: {response}", 1.0)]
 
 # --- actions ---
 
 def notify(title: str, message: str):
     log(f"NOTIFY — sending: title={title!r} message={message!r}")
     result = subprocess.run([
-        "sudo", "-u", "dmrivers", "/usr/local/bin/focus_notify", "-u", "critical", "-t", "4000", title, message,
+        "sudo", "-u", DEV_USER, "/usr/local/bin/focus_notify", "-u", "critical", "-t", "4000", title, message,
     ], capture_output=True, text=True)
     if result.returncode != 0:
         log(f"NOTIFY ERROR — exit={result.returncode} stderr={result.stderr.strip()!r}")
@@ -254,10 +273,10 @@ def get_session_id() -> str:
     r = subprocess.run(["loginctl", "list-sessions", "--no-legend"], capture_output=True, text=True)
     for line in r.stdout.splitlines():
         parts = line.split()
-        if len(parts) >= 3 and parts[2] == "dmrivers":
-            log(f"SESSION — found session {parts[0]} for dmrivers")
+        if len(parts) >= 3 and parts[2] == DEV_USER:
+            log(f"SESSION — found session {parts[0]} for {DEV_USER}")
             return parts[0]
-    log("SESSION — no session found for dmrivers!")
+    log(f"SESSION — no session found for {DEV_USER}!")
     return ""
 
 def lock_screen():
@@ -314,7 +333,7 @@ def lock_project():
     log("PROJECT — locked")
 
 def unlock_project():
-    log("PROJECT — unlocking (chown to dmrivers)...")
+    log(f"PROJECT — unlocking (chown to {DEV_USER})...")
     subprocess.run(["sudo", "/usr/local/bin/focus_unlock"], check=False)
     log("PROJECT — unlocked")
 
@@ -410,9 +429,9 @@ def main():
         pass
 
     print(f"PID: {os.getpid()}", flush=True)
-    print(f"Loading {MODEL}...", flush=True)
+    print("Loading CLIP (fastembed)...", flush=True)
     model = load_model()
-    print(f"{MODEL} loaded.", flush=True)
+    print("CLIP loaded.", flush=True)
 
     use_system_time = os.environ.get("FOCUS_USE_SYSTEM_TIME", "").lower() in ("1", "true", "yes")
 
@@ -430,7 +449,7 @@ def main():
     remaining = (stop_time - datetime.now()).total_seconds()
     print(f"Remaining:    {remaining:.0f}s ({remaining/60:.1f}m)", flush=True)
     print(f"Backdoor:     touch {BACKDOOR_FILE}", flush=True)
-    print(f"Check interval: {CHECK_INTERVAL}s {MODEL}", flush=True)
+    print(f"Check interval: {CHECK_INTERVAL}s clip", flush=True)
     if ROLLING_ALLOWANCE:
         print(f"Allowances:   {ALLOWANCE_MAX} max, earn +1 per {ALLOWANCE_EARN_MINUTES}m on-task\n", flush=True)
 
@@ -503,7 +522,7 @@ def main():
 
             if now - last_clip_check >= CHECK_INTERVAL:
                 check_count += 1
-                log(f"{MODEL.upper()} — check #{check_count} starting screenshot...")
+                log(f"CLIP — check #{check_count} starting screenshot...")
                 with tempfile.NamedTemporaryFile(suffix=".png", delete=True) as f:
                     path = f.name
                 try:
@@ -517,10 +536,9 @@ def main():
                         log(f"KNOWN TITLE — green-lit, skipping CLIP")
                         on_task, margin, labeled = True, 1.0, [("known on-task title", 1.0)]
                     else:
-                        if MODEL == "clip":
-                            ocr = _ocr_text(path)
-                            log(f"OCR — {len(ocr)} chars: {ocr[:120]!r}")
-                        log(f"{MODEL.upper()} — running inference...")
+                        ocr = _ocr_text(path)
+                        log(f"OCR — {len(ocr)} chars: {ocr[:120]!r}")
+                        log("CLIP — running inference...")
                         on_task, margin, labeled = check_on_task(model, path, window_title=win_title)
 
                         if not on_task and LEARNING_MODE and win_title:
@@ -568,8 +586,8 @@ def main():
 
                     allowance_str = f"  allowances={allowances}/{ALLOWANCE_MAX}" if ROLLING_ALLOWANCE else ""
                     status = "ON TASK ✓" if on_task else "OFF TASK ✗"
-                    log(f"{MODEL.upper()} — {status}  margin={margin:+.4f}  checks={check_count}  on={intervals_on}  off={intervals_off}{allowance_str}")
-                    log(f"{MODEL.upper()} — scores:")
+                    log(f"CLIP — {status}  margin={margin:+.4f}  checks={check_count}  on={intervals_on}  off={intervals_off}{allowance_str}")
+                    log("CLIP — scores:")
                     for label, score in sorted(labeled, key=lambda x: -x[1]):
                         if label in ON_TASK_LABELS:
                             tag = "(ON) "
@@ -590,7 +608,7 @@ def main():
                             notify("Focus Guard", "Get back to work — locking in 4s...")
                             lock_screen()
                 except Exception as e:
-                    log(f"{MODEL.upper()} ERROR — {e}")
+                    log(f"CLIP ERROR — {e}")
                     import traceback
                     traceback.print_exc()
                 finally:

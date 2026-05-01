@@ -6,7 +6,7 @@
 #   passcode  — 8 hex chars, mode 600 (root-only)
 #   ct        — tlock ciphertext hex, mode 644 (world-readable; not a secret)
 #   round     — drand round number, mode 644
-set -e
+set -euo pipefail
 STOP_ROUND="${1:-0}"
 PUBKEY="${2:-}"
 SESSION_DIR=/var/lib/focus_guard/session
@@ -28,7 +28,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 if [ ! -f "$TLOCK_LIB/tlock_encrypt.js" ] || [ ! -d "$TLOCK_LIB/node_modules" ]; then
-    echo "focus_session_init: $TLOCK_LIB not populated — re-run install_focus_guard.sh." >&2
+    echo "focus_session_init: $TLOCK_LIB not populated — re-run install.sh." >&2
     exit 1
 fi
 

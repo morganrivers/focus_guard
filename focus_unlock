@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
-# Restore the project tree to dmrivers when a focus session ends.
-# See focus_lock for why the path is hardcoded.
-set -e
-chown -R dmrivers:dmrivers /home/dmrivers/Code/focus_guard
+# Restore the project tree to its owning user when a focus session ends.
+# See focus_lock for why the path comes from /etc/focus_guard.conf.
+set -euo pipefail
+
+CONF="${FOCUS_CONF:-/etc/focus_guard.conf}"
+if [ -r "$CONF" ]; then
+    . "$CONF"
+else
+    : "${FOCUS_USER:=$(id -un)}"
+    : "${FOCUS_DIR:=$(cd "$(dirname "$0")" && pwd)}"
+fi
+
+chown -R "$FOCUS_USER":"$FOCUS_USER" "$FOCUS_DIR"

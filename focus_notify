@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# notify-send shim invoked by focusguard via `sudo -u dmrivers`. Sudo strips
-# DISPLAY/DBUS_SESSION_BUS_ADDRESS, so reconstruct them: id -u resolves to
-# dmrivers' UID (since EUID has already been switched), and DISPLAY=:0 matches
-# this single-seat workstation.
+# notify-send shim invoked by focusguard via `sudo -u $FOCUS_USER`. Sudo strips
+# DISPLAY/DBUS_SESSION_BUS_ADDRESS, so reconstruct them: id -u resolves to the
+# desktop user's UID (since EUID has already been switched), and DISPLAY=:0
+# matches a single-seat workstation.
 exec env \
     DISPLAY=:0 \
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" \

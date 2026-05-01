@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
+
+CONF="${FOCUS_CONF:-/etc/focus_guard.conf}"
+if [ -r "$CONF" ]; then
+    . "$CONF"
+else
+    : "${FOCUS_USER:=$(id -un)}"
+fi
+
 rm -f /etc/focus_guard_stop_round /etc/focus_guard_stop_ts /etc/focus_guard_pubkey
-rm -f /etc/sudoers.d/dmrivers_focus
+rm -f "/etc/sudoers.d/${FOCUS_USER}_focus"
 rm -rf /var/lib/focus_guard/session
-getent group sudo | grep -q dmrivers || gpasswd -a dmrivers sudo
+getent group sudo | grep -q "\b${FOCUS_USER}\b" || gpasswd -a "$FOCUS_USER" sudo
 echo "Backdoor unlock: sudo restored."

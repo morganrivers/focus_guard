@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
+
+CONF="${FOCUS_CONF:-/etc/focus_guard.conf}"
+if [ -r "$CONF" ]; then
+    . "$CONF"
+else
+    : "${FOCUS_USER:=$(id -un)}"
+fi
+
 STOP_ROUND="${1:-0}"
 STOP_TS="${2:-0}"
 PUBKEY="${3:-}"
@@ -23,12 +31,12 @@ if [ -n "$PUBKEY" ]; then
     chmod 644 /etc/focus_guard_pubkey
 fi
 
-gpasswd -d dmrivers sudo 2>/dev/null || true
-cat > /etc/sudoers.d/dmrivers_focus << 'SUDOEOF'
-dmrivers ALL=(root) NOPASSWD: /usr/local/bin/focus_sudo_unlock
-dmrivers ALL=(root) NOPASSWD: /usr/local/bin/focus_sudo_unlock_offline
+gpasswd -d "$FOCUS_USER" sudo 2>/dev/null || true
+cat > "/etc/sudoers.d/${FOCUS_USER}_focus" <<SUDOEOF
+$FOCUS_USER ALL=(root) NOPASSWD: /usr/local/bin/focus_sudo_unlock
+$FOCUS_USER ALL=(root) NOPASSWD: /usr/local/bin/focus_sudo_unlock_offline
 SUDOEOF
-chmod 440 /etc/sudoers.d/dmrivers_focus
+chmod 440 "/etc/sudoers.d/${FOCUS_USER}_focus"
 
 # In drand mode, encryption must succeed — without it there's no offline-unlock path.
 # Fail loud so the caller can fall back to system-time mode and retry.
@@ -36,7 +44,7 @@ if [ "$STOP_ROUND" != "0" ] && [ -n "$PUBKEY" ]; then
     if ! /usr/local/bin/focus_session_init "$STOP_ROUND" "$PUBKEY"; then
         echo "focus_session_init failed — rolling back drand-mode lock." >&2
         rm -f /etc/focus_guard_stop_round /etc/focus_guard_stop_ts /etc/focus_guard_pubkey
-        rm -f /etc/sudoers.d/dmrivers_focus
+        rm -f "/etc/sudoers.d/${FOCUS_USER}_focus"
         exit 2
     fi
 fi

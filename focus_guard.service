@@ -9,18 +9,15 @@ Type=simple
 User=focusguard
 Group=focusguard
 
-ExecStart=/home/dmrivers/micromamba/envs/4j/bin/python /home/dmrivers/Code/focus_guard/focus_guard.py
+ExecStart=__FOCUS_VENV_PYTHON__ __FOCUS_DIR__/focus_guard.py
 Restart=on-failure
 RestartSec=10
 
 Environment=DISPLAY=:0
-Environment=XAUTHORITY=/home/dmrivers/.Xauthority
-Environment=HF_HOME=/home/dmrivers/Code/focus_guard/models
-Environment=HF_HUB_OFFLINE=1
-Environment=TRANSFORMERS_OFFLINE=1
-Environment=HOME=/home/dmrivers
-Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
-EnvironmentFile=/home/dmrivers/Code/focus_guard/focus_guard.env
+Environment=XAUTHORITY=__FOCUS_USER_HOME__/.Xauthority
+Environment=HOME=__FOCUS_USER_HOME__
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/__FOCUS_UID__/bus
+EnvironmentFile=__FOCUS_DIR__/focus_guard.env
 
 [Install]
 WantedBy=multi-user.target

@@ -1,153 +1,141 @@
 # focus_guard
 
-A productivity enforcement tool that uses local computer vision to detect whether you are on task, locks your screen when you drift, and uses a cryptographic time-lock beacon to prevent you from ending the session early.
+Opinionated personal-use focus-enforcement tooling for Linux (X11 + systemd).
+Distro-agnostic, but the installer is only regularly tested on apt-based systems.
+
+A background service takes a screenshot every 15 seconds, runs it through a
+local CLIP model, and locks your screen when the model decides you're off-task.
+Session length is committed at start time; the service exits when a public
+[drand](https://drand.love/) beacon round publishes — a tamper-evident clock
+you can't fast-forward by editing your system time.
 
 ---
 
-## Overview
+## Requirements
 
-focus_guard runs as a background system service under a dedicated `focusguard` user. It periodically takes a screenshot and uses a local CLIP model to classify whether you are working on your designated task. If you are not, it sends a desktop notification and locks your screen. The session can only end when a pre-determined deadline arrives, verified by the [drand](https://drand.love/) distributed randomness beacon — a public, tamper-evident clock that cannot be faked.
+- Linux with X11 and systemd
+- Distro-agnostic; the installer checks for `scrot`, `notify-send`, `zenity`,
+  `node`, `npm`, `python3`, `xhost`, `loginctl`, `systemctl`, `curl`, `chown`,
+  `useradd`, `visudo` and prints a per-distro install hint if anything is
+  missing (it never invokes a package manager itself).
+- Python 3.8+ with the `venv` module
+- Node.js 16+
+- ~700 MB free disk (Python venv + ONNX CLIP models + Node deps)
+- Internet on first install for the model download. After install, the tool
+  runs offline if you start sessions with `--system-time`. The drand-mode
+  deadline check and the online unlock page need internet.
 
-The core idea: make distraction sufficiently annoying that staying on task becomes the path of least resistance.
-
----
-
-## Components
-
-### CLIP-based focus detection (`focus_guard.py`)
-
-Every 15 seconds, the service takes a screenshot using `scrot` and runs it through `clip-ViT-B-32` (a local, offline vision-language model). CLIP scores the screenshot against a set of candidate text labels — one group describing on-task states, another describing off-task states. If the best off-task label scores higher than the best on-task label, the session is flagged.
-
-CLIP was chosen because:
-- It runs entirely locally with no API calls or network dependency
-- It loads in seconds and runs in under 1 second per check
-- It uses only ~400MB RAM
-- It handles rich natural language descriptions as labels, meaning you can describe your task in plain English
-
-The on-task and off-task labels are defined at the top of `focus_guard.py` and should be updated to match your actual task before starting a session.
-
-### Screen locking
-
-When an off-task check is detected, focus_guard:
-1. Sends a critical desktop notification: "Get back to work — locking in 4s..."
-2. Waits 4 seconds (so you can see the warning)
-3. Calls `loginctl lock-session 2` to lock dmrivers' session
-
-`loginctl lock-session` was chosen over tools like `i3lock` or `slock` because it locks the *session owner's* session (dmrivers), meaning you unlock it with your own password — not the `focusguard` user's password (which you don't know).
-
-### drand time-lock stop signal
-
-The session stop time is set when you launch focus_guard. The service calculates the corresponding round number on the [drand quicknet](https://drand.love/) mainnet beacon (which publishes a new random value every 3 seconds). It then polls that round endpoint every 30 seconds. When the beacon publishes that round — i.e., when your deadline arrives — the service exits cleanly.
-
-This means:
-- You cannot fake the stop time (the beacon is distributed across the League of Entropy)
-- If you are offline, the session continues until you reconnect and the beacon is reachable
-- Past rounds are always available, so if you set a deadline in the past it resolves immediately
-
-The beacon is purely used as a tamper-evident clock. No encryption or decryption is involved.
-
-### Backdoor
-
-While the drand beacon provides the intended stop mechanism, a backdoor exists for safety during testing:
+## Install
 
 ```bash
-touch /tmp/focus_stop
+curl -sSL https://github.com/morganrivers/focus_guard/releases/latest/download/install.sh | sudo -E bash
 ```
 
-The service checks for this file on every loop iteration and exits cleanly if it exists. The file is deleted automatically on exit.
+This will:
+1. Create the `focusguard` system user (no login shell).
+2. Install the project into `~/.local/share/focus_guard/` and create a Python venv.
+3. Download the CLIP ONNX models (`Qdrant/clip-ViT-B-32-text` + `-vision`) into the project dir.
+4. Vendor `tlock-js` + `node_modules` into `/usr/local/lib/focus_guard/`.
+5. Install root-owned helper scripts to `/usr/local/bin/focus_*` and a sudoers rule at `/etc/sudoers.d/focusguard`.
+6. Render and enable `/etc/systemd/system/focus_guard.service`.
+7. Run an offline crypto self-test (drand fixture tlock encrypt/decrypt round-trip) — install fails if this fails.
+8. Add a `focus_guard` wrapper to `~/.local/bin/`.
 
-The backdoor is intentional and documented. The roadmap includes removing it once the system has been validated in production, at which point the only stop mechanism will be the drand beacon.
+Optional environment overrides:
 
-### File locking via chown
-
-When the service starts, it calls `focus_lock` (a root-owned wrapper script) to `chown -R` the entire `~/Code/focus_guard` directory to the `focusguard` user. This means:
-- You cannot edit `focus_guard.py` to change the labels or disable checks mid-session
-- You cannot edit the install script to weaken the setup mid-session
-
-When the service exits (via beacon, backdoor, or crash), it calls `focus_unlock` to return ownership to dmrivers. The files are freely editable between sessions.
-
-The `focusguard` user is in the `dmrivers` group, so it can always read the files regardless of which user owns them (directory permissions are set to 750).
-
-### focusguard system user
-
-The service runs as `focusguard`, a system user with no home directory and no login shell (`/usr/sbin/nologin`). This means:
-- Your normal `dmrivers` account cannot `kill` the process without `sudo`
-- You cannot `systemctl stop focus_guard.service` without `sudo`
-- The session is enforced at the OS level, not just by the script
-
-The `focusguard` user has a minimal set of `sudo` privileges defined in `/etc/sudoers.d/focusguard`:
-- `loginctl lock-session 2` — to lock dmrivers' screen
-- `/usr/local/bin/focus_lock` — to lock project files on session start
-- `/usr/local/bin/focus_unlock` — to unlock project files on session end
-- `notify-send` as dmrivers — to send desktop notifications through dmrivers' D-Bus session
-
-### i3 status bar integration
-
-focus_guard writes session statistics to `/tmp/i3_focus` after every CLIP check:
-
-```
-focus: 12.5m on / 2.5m off
-```
-
-This file is read by `~/.config/i3/brightness_json_wrapper.sh`, which injects it as a JSON block into the i3bar output stream. It appears in green (`#a3be8c`, matching `color_good` in the i3status config) while the session is active, and disappears automatically when the session ends (the file is deleted in the `finally` block).
-
-The minutes are calculated from the count of 15-second CLIP intervals classified as on-task or off-task respectively, giving you a live view of focus quality across the session.
-
----
-
-## Installation
-
-```bash
-sudo bash ~/Code/focus_guard/install_focus_guard.sh
-```
-
-The install script is idempotent — safe to re-run at any time. It:
-- Creates the `focusguard` system user
-- Copies the CLIP model into `~/Code/focus_guard/models/` if not already there
-- Sets file permissions (dmrivers-owned between sessions)
-- Creates `/usr/local/bin/focus_lock` and `/usr/local/bin/focus_unlock`
-- Writes `/etc/sudoers.d/focusguard`
-- Writes and enables `/etc/systemd/system/focus_guard.service`
-
----
+- `FOCUS_DIR=...` — install into a non-default location.
+- `FOCUS_UNLOCK_URL_BASE=...` — point the QR/unlock flow at your own copy of `unlock.html` instead of the project default.
 
 ## Usage
 
 ```bash
 focus_guard --timer 2h
-focus_guard --timer 90 minutes
 focus_guard --time 17:30
+focus_guard --timer 90 minutes
+focus_guard --timer 25 minutes --system-time   # offline-friendly
 ```
 
-The `focus_guard` launcher (`~/.local/bin/focus_guard`) parses the deadline, writes it to `/tmp/focus_guard.env` for the service to read, starts `focus_guard.service` via sudo, and launches `/usr/local/bin/timer` in the background to show a countdown in the terminal and i3bar.
+The launcher writes the deadline to `$FOCUS_DIR/focus_guard.env` and restarts
+`focus_guard.service` via sudo. The session ends when the configured drand
+round publishes (or, in `--system-time` mode, when the local clock crosses the
+deadline).
 
----
+## Backdoor (intentional)
 
-## Customising the task labels
+While focus_guard is in early development, an explicit escape hatch is provided:
 
-Edit `~/Code/focus_guard/focus_guard.py` (only possible between sessions):
-
-```python
-ON_TASK_LABELS = [
-    "Google Slides presentation open in a browser with slide thumbnails",
-    "editing slides about forecasting, statistical methods or machine learning",
-    "presentation slides showing charts, bullet points and research results",
-]
-OFF_TASK_LABELS = [
-    "browsing social media, news or entertainment",
-    "watching video or entertainment",
-    "reading or writing emails or messages",
-    "idle screen or desktop",
-    "chat application or messaging",
-]
+```bash
+touch /tmp/focus_guard_stop
 ```
 
-Labels should be written as natural image captions. CLIP performs best with descriptive phrases rather than single words. The on-task check passes if the highest-scoring on-task label beats the highest-scoring off-task label.
+This immediately ends the active session. It's intentional — the system isn't
+yet stable enough to remove it. Once you trust the tool, you can disable the
+backdoor by deleting the corresponding check from `$FOCUS_DIR/focus_guard.py`
+(grep for `/tmp/focus_guard_stop`). The change applies on the next service
+restart, so do it between sessions.
 
----
+## Customizing labels
 
-## Roadmap
+Edit `ON_TASK_LABELS` and `OFF_TASK_LABELS` near the top of
+`$FOCUS_DIR/focus_guard.py`. Labels are natural-language image captions; CLIP
+performs best with descriptive phrases rather than single words. A check
+passes if the highest-scoring on-task label beats the highest-scoring off-task
+label. Labels are read at session start, so edits take effect on the next
+session — they cannot be edited mid-session because the project tree is
+chowned to `focusguard` while the service is running.
 
-- Remove the backdoor file mechanism once reliability is confirmed
-- Lock `/etc/systemd/system/focus_guard.service` against editing without sudo (currently root-owned, so already protected)
-- Optionally: remove dmrivers from sudoers during a session by encrypting the sudoers file with tlock, making even sudo unavailable until the beacon fires
+## Optional: sudo-revocation feature
+
+`focus_sudo_lock` removes you from the `sudo` group at session start and
+time-locks recovery against the drand beacon. The sudo group is restored when
+the configured round publishes (or, offline, when you scan the QR code with
+your phone, decrypt the passcode, and type it back in).
+
+> **EXPERIMENTAL — can lock you out of sudo.** If the drand beacon is
+> unreachable at deadline and the offline-unlock script is broken on your
+> machine, you will not have sudo until you boot into single-user mode and
+> manually clean up `/etc/sudoers.d/`. The installer runs an offline
+> self-test of the tlock encrypt/decrypt pipeline against a checked-in
+> beacon fixture and refuses to complete if it fails — so if the install
+> succeeded the recovery path at least works on this machine. Don't enable on a primary
+> machine without testing recovery first. This feature is opt-in: the
+> install does not auto-invoke `focus_sudo_lock`.
+
+## Hosting your own unlock page
+
+The default `https://morganrivers.nfshost.com/unlock.html` works but is owned
+by the project author. To remove that dependency, copy `unlock.html` from the
+repo to any web server and pass `FOCUS_UNLOCK_URL_BASE=https://your.host/unlock.html`
+when running the installer.
+
+## Uninstall
+
+```bash
+curl -sSL https://github.com/morganrivers/focus_guard/releases/latest/download/install.sh | sudo bash -s uninstall
+```
+
+The uninstaller removes the systemd unit, helper scripts, sudoers files,
+session state, the system user, and the `.xprofile` line. It prompts before
+deleting `$FOCUS_DIR` (which contains the venv and the cached ONNX models).
+
+## Limitations
+
+- X11 only — no Wayland support.
+- Single-user assumption: one `$FOCUS_USER`, one auto-detected login session.
+- The installer doesn't run a package manager. If a system binary is missing,
+  install it yourself using the printed per-distro hint.
+- The default unlock URL (`morganrivers.nfshost.com`) is a single point of
+  dependency until you host your own copy.
+- The drand beacon is a network dependency in non-`--system-time` mode.
+  Offline use requires `--system-time`, which trades the tamper-evident clock
+  for the local one.
+
+## Design
+
+See [DESIGN.md](DESIGN.md) for the full architecture write-up: CLIP labeling,
+chown locking, the systemd/sudoers split, the drand round mechanism, and the
+`tlock`-encrypted offline-unlock flow.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

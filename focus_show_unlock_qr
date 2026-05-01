@@ -5,9 +5,17 @@
 # a tlock ciphertext, neither of which are secrets. The phone is what fetches
 # the beacon and decrypts the passcode — useful when the dev machine has no
 # internet but the phone has cell service.
-set -e
+set -euo pipefail
+
+CONF="${FOCUS_CONF:-/etc/focus_guard.conf}"
+if [ -r "$CONF" ]; then
+    . "$CONF"
+fi
+: "${FOCUS_UNLOCK_URL_BASE:=https://morganrivers.nfshost.com/unlock.html}"
+: "${FOCUS_VENV:=}"
+
 SESSION_DIR=/var/lib/focus_guard/session
-URL_BASE="https://morganrivers.nfshost.com/unlock.html"
+URL_BASE="$FOCUS_UNLOCK_URL_BASE"
 
 if [ ! -r "$SESSION_DIR/round" ] || [ ! -r "$SESSION_DIR/ct" ]; then
     echo "No active focus session (or session was started in system-clock mode)." >&2
@@ -31,10 +39,11 @@ URL="${URL_BASE}?r=${ROUND}&ct=${CT}"
 
 echo "focus_guard unlock — scan with phone:"
 echo
-if command -v qrencode >/dev/null 2>&1; then
-    qrencode -t UTF8 -o - "$URL"
+PYBIN="${FOCUS_VENV:+$FOCUS_VENV/bin/python3}"
+if [ -n "$PYBIN" ] && [ -x "$PYBIN" ] && "$PYBIN" -c 'import segno' 2>/dev/null; then
+    "$PYBIN" -c 'import sys, segno; segno.make(sys.argv[1]).terminal(compact=True)' "$URL"
 else
-    echo "(qrencode not installed — type the URL into your phone manually)"
+    echo "(segno not available in $PYBIN — type the URL into your phone manually)"
 fi
 echo
 echo "Round: $ROUND"

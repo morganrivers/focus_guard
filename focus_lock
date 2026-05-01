@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
 # Hand the project tree to focusguard for the duration of a focus session.
 # Called via sudo by focus_guard.py's lock_project(). Args are ignored — the
-# path is fixed here so the matching sudoers rule doesn't have to whitelist
-# arguments containing colons.
-set -e
-chown -R focusguard:focusguard /home/dmrivers/Code/focus_guard
+# path comes from /etc/focus_guard.conf so the matching sudoers rule doesn't
+# have to whitelist arguments containing colons.
+set -euo pipefail
+
+CONF="${FOCUS_CONF:-/etc/focus_guard.conf}"
+if [ -r "$CONF" ]; then
+    . "$CONF"
+else
+    : "${FOCUS_USER:=$(id -un)}"
+    : "${FOCUS_DIR:=$(cd "$(dirname "$0")" && pwd)}"
+fi
+
+chown -R focusguard:focusguard "$FOCUS_DIR"
