@@ -37,7 +37,41 @@ def _load_conf() -> dict:
 CFG = _load_conf()
 PROJECT_DIR = CFG["FOCUS_DIR"]
 ENV_FILE = os.path.join(PROJECT_DIR, "focus_guard.env")
+LABELS_FILE = os.path.join(PROJECT_DIR, "focus_labels.txt")
 BACKDOOR_FILE = "/tmp/focus_guard_stop"
+
+
+def _format_duration(seconds: float) -> str:
+    total_min = round(seconds / 60)
+    if total_min < 60:
+        return f"{total_min} minutes"
+    h, m = divmod(total_min, 60)
+    return f"{h} hours" if m == 0 else f"{h} hours {m} minutes"
+
+
+def confirm_long_session(secs: int):
+    """Require typed confirmation for any session over 10 minutes so a
+    mistyped duration can't lock the screen for hours."""
+    if secs <= 600:
+        return
+    if not sys.stdin.isatty():
+        return
+    duration_str = _format_duration(secs)
+    expected = f"understood {duration_str}"
+    print()
+    print(f"  Long focus session — your screen will be locked when off-task.")
+    print(f"  Session length: {duration_str}")
+    print(f"  Type exactly to confirm: {expected}")
+    while True:
+        try:
+            response = input("  > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nAborted.")
+            sys.exit(1)
+        if response == expected:
+            print()
+            return
+        print(f"  Expected exactly: {expected!r}")
 
 
 def parse_duration_secs(s: str) -> int | None:
@@ -91,9 +125,16 @@ def main():
         if secs <= 0:
             sys.exit("Stop time is in the past.")
 
+    confirm_long_session(secs)
+
     stop_str = stop_time.strftime("%H:%M:%S")
     print(f"Focus session until {stop_time.strftime('%H:%M:%S')} ({secs // 60}m {secs % 60}s from now)")
     print(f"Backdoor: touch {BACKDOOR_FILE}")
+    if os.path.isfile(LABELS_FILE):
+        print(f"Labels:   {LABELS_FILE}")
+        print(f"          (edit on/off-task phrases between sessions; re-parsed at every start)")
+    else:
+        print(f"Labels:   {LABELS_FILE} (missing — built-in defaults will be used)")
 
     try:
         os.remove(BACKDOOR_FILE)

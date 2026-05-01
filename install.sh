@@ -143,6 +143,11 @@ if [ "$SOURCE_DIR" != "$FOCUS_DIR" ]; then
         sudo -u "$FOCUS_USER" rm -rf "$FOCUS_DIR/tests"
         sudo -u "$FOCUS_USER" cp -r "$SOURCE_DIR/tests" "$FOCUS_DIR/tests"
     fi
+    # Labels file is user-editable — only seed it if not already present so
+    # reinstalling doesn't clobber customized phrases.
+    if [ -e "$SOURCE_DIR/focus_labels.txt" ] && [ ! -e "$FOCUS_DIR/focus_labels.txt" ]; then
+        sudo -u "$FOCUS_USER" cp "$SOURCE_DIR/focus_labels.txt" "$FOCUS_DIR/focus_labels.txt"
+    fi
 fi
 
 # Python venv + deps

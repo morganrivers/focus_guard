@@ -49,18 +49,21 @@ PROJECT_DIR = CFG["FOCUS_DIR"]
 DEV_USER = CFG["FOCUS_USER"]
 LEARNING_MODE = True          # True: ask via zenity when off-task; False: just use saved list
 KNOWN_TITLES_FILE = os.path.join(PROJECT_DIR, "known_titles.json")
+LABELS_FILE = os.path.join(PROJECT_DIR, "focus_labels.txt")
 ZENITY_TITLE_BUDGET = 3       # max unique window titles to ask about per session (non-rolling mode)
 ROLLING_ALLOWANCE = True      # True: token-bucket allowances; False: fixed ZENITY_TITLE_BUDGET
 ALLOWANCE_MAX = 3             # max allowances held at once
 ALLOWANCE_EARN_MINUTES = 10   # on-task minutes needed to earn +1 allowance
 
-ON_TASK_LABELS = [
+# Fallback labels used only when LABELS_FILE is missing — the installed copy
+# of focus_labels.txt is the source of truth users edit between sessions.
+DEFAULT_ON_TASK_LABELS = [
     "content on screen relating to forecasting or statistical models",
     "presentation or slide editor open on screen",
     "programming work related to forecasting",
     "content relating to writing a thesis",
 ]
-OFF_TASK_LABELS = [
+DEFAULT_OFF_TASK_LABELS = [
     "programming work unrelated to forecasting",
     "social media feed or news website",
     "video streaming or entertainment website",
@@ -69,6 +72,8 @@ OFF_TASK_LABELS = [
     "chat or messaging application",
     "video game",
 ]
+ON_TASK_LABELS: list[str] = []
+OFF_TASK_LABELS: list[str] = []
 CHECK_INTERVAL = 15
 DRAND_CHECK_INTERVAL = 30
 BACKDOOR_FILE = "/tmp/focus_guard_stop"
@@ -89,6 +94,41 @@ QUICKNET_PUBKEY = (
 
 def log(msg: str):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+# --- Labels ---
+
+def load_labels() -> tuple[list[str], list[str]]:
+    """Parse LABELS_FILE; fall back to defaults if it's missing.
+
+    Format: '[on_task]' / '[off_task]' section headers, one label per line,
+    '#' comments and blank lines ignored. A missing file is normal on first
+    run (defaults used); empty sections raise so the user notices the typo
+    before a session runs with broken classification.
+    """
+    if not os.path.isfile(LABELS_FILE):
+        log(f"LABELS — file not found at {LABELS_FILE}, using built-in defaults")
+        return list(DEFAULT_ON_TASK_LABELS), list(DEFAULT_OFF_TASK_LABELS)
+
+    sections: dict[str, list[str]] = {"on_task": [], "off_task": []}
+    current: str | None = None
+    with open(LABELS_FILE) as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                name = line[1:-1].strip().lower()
+                if name not in sections:
+                    raise ValueError(f"{LABELS_FILE}:{lineno}: unknown section '[{name}]' (expected [on_task] or [off_task])")
+                current = name
+                continue
+            if current is None:
+                raise ValueError(f"{LABELS_FILE}:{lineno}: label '{line}' before any [on_task]/[off_task] section")
+            sections[current].append(line)
+
+    if not sections["on_task"] or not sections["off_task"]:
+        raise ValueError(f"{LABELS_FILE}: both [on_task] and [off_task] must contain at least one label")
+    return sections["on_task"], sections["off_task"]
 
 # --- Known titles ---
 
@@ -366,17 +406,33 @@ def _format_duration(seconds: float) -> str:
     h, m = divmod(total_min, 60)
     return f"{h} hours" if m == 0 else f"{h} hours {m} minutes"
 
-def violent_confirmation(remaining_seconds: float):
+def confirm_long_session(remaining_seconds: float, violent: bool):
+    """Gate sessions over 10 minutes behind a typed confirmation.
+
+    Fires for any long session — locking or violent — so a mistyped duration
+    can't strand the user. In --violent mode prints an extra prominent
+    warning that off-task windows are killed (not just hidden behind a lock),
+    so a user who reflex-types the confirmation still sees the escalation.
+    """
     if remaining_seconds <= 600:
         return
     if not sys.stdin.isatty():
-        log("VIOLENT — no tty, skipping confirmation")
+        log("CONFIRM — no tty, skipping long-session confirmation")
         return
     duration_str = _format_duration(remaining_seconds)
     expected = f"understood {duration_str}"
-    print(f"\n  *** VIOLENT mode: off-task windows will be KILLED, not locked ***")
+    print()
+    if violent:
+        bar = "*" * 64
+        print(f"  {bar}")
+        print(f"  *** VIOLENT MODE — kill -9 against off-task window PIDs   ***")
+        print(f"  *** Off-task windows are KILLED, not locked. Unsaved work ***")
+        print(f"  *** in those windows will be LOST. This is not a drill.   ***")
+        print(f"  {bar}")
+    else:
+        print(f"  Long focus session — your screen will be locked when off-task.")
     print(f"  Session length: {duration_str}")
-    print(f'  Type exactly to confirm: {expected}')
+    print(f"  Type exactly to confirm: {expected}")
     while True:
         try:
             response = input("  > ").strip()
@@ -419,8 +475,7 @@ def main():
     stop_time = parse_stop_time(raw)
     remaining_preview = (stop_time - datetime.now()).total_seconds()
 
-    if violent:
-        violent_confirmation(remaining_preview)
+    confirm_long_session(remaining_preview, violent)
 
     try:
         with open(BAR_FILE, "w") as f:
@@ -429,6 +484,13 @@ def main():
         pass
 
     print(f"PID: {os.getpid()}", flush=True)
+
+    global ON_TASK_LABELS, OFF_TASK_LABELS
+    ON_TASK_LABELS, OFF_TASK_LABELS = load_labels()
+    print(f"Labels file:  {LABELS_FILE}", flush=True)
+    print(f"  on-task ({len(ON_TASK_LABELS)}):  {ON_TASK_LABELS}", flush=True)
+    print(f"  off-task ({len(OFF_TASK_LABELS)}): {OFF_TASK_LABELS}", flush=True)
+
     print("Loading CLIP (fastembed)...", flush=True)
     model = load_model()
     print("CLIP loaded.", flush=True)

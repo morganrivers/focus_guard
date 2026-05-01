@@ -76,13 +76,15 @@ restart, so do it between sessions.
 
 ## Customizing labels
 
-Edit `ON_TASK_LABELS` and `OFF_TASK_LABELS` near the top of
-`$FOCUS_DIR/focus_guard.py`. Labels are natural-language image captions; CLIP
-performs best with descriptive phrases rather than single words. A check
-passes if the highest-scoring on-task label beats the highest-scoring off-task
-label. Labels are read at session start, so edits take effect on the next
-session — they cannot be edited mid-session because the project tree is
-chowned to `focusguard` while the service is running.
+Edit `$FOCUS_DIR/focus_labels.txt`. The format has two sections,
+`[on_task]` and `[off_task]`, with one phrase per line; `#` starts a
+comment. Labels are natural-language image captions, so CLIP performs best
+with descriptive phrases rather than single words. A check passes if the
+highest-scoring on-task label beats the highest-scoring off-task label. The
+launcher prints the file path on every start, and labels are re-parsed at
+session start — edits take effect on the next session. They cannot be
+edited mid-session because the project tree is chowned to `focusguard`
+while the service is running.
 
 ## Optional: sudo-revocation feature
 
@@ -90,16 +92,6 @@ chowned to `focusguard` while the service is running.
 time-locks recovery against the drand beacon. The sudo group is restored when
 the configured round publishes (or, offline, when you scan the QR code with
 your phone, decrypt the passcode, and type it back in).
-
-> **EXPERIMENTAL — can lock you out of sudo.** If the drand beacon is
-> unreachable at deadline and the offline-unlock script is broken on your
-> machine, you will not have sudo until you boot into single-user mode and
-> manually clean up `/etc/sudoers.d/`. The installer runs an offline
-> self-test of the tlock encrypt/decrypt pipeline against a checked-in
-> beacon fixture and refuses to complete if it fails — so if the install
-> succeeded the recovery path at least works on this machine. Don't enable on a primary
-> machine without testing recovery first. This feature is opt-in: the
-> install does not auto-invoke `focus_sudo_lock`.
 
 ## Hosting your own unlock page
 
@@ -117,18 +109,6 @@ curl -sSL https://github.com/morganrivers/focus_guard/releases/latest/download/i
 The uninstaller removes the systemd unit, helper scripts, sudoers files,
 session state, the system user, and the `.xprofile` line. It prompts before
 deleting `$FOCUS_DIR` (which contains the venv and the cached ONNX models).
-
-## Limitations
-
-- X11 only — no Wayland support.
-- Single-user assumption: one `$FOCUS_USER`, one auto-detected login session.
-- The installer doesn't run a package manager. If a system binary is missing,
-  install it yourself using the printed per-distro hint.
-- The default unlock URL (`morganrivers.nfshost.com`) is a single point of
-  dependency until you host your own copy.
-- The drand beacon is a network dependency in non-`--system-time` mode.
-  Offline use requires `--system-time`, which trades the tamper-evident clock
-  for the local one.
 
 ## Design
 

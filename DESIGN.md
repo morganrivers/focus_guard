@@ -68,8 +68,10 @@ the *session owner's* session, meaning recovery is the user's normal screen
 unlock — not the `focusguard` user's password (which they don't know).
 
 `--violent` mode replaces the lock with `kill -9` against the active window's
-PID. It requires an explicit "understood N minutes" typed confirmation if the
-session length exceeds 10 minutes, so it can't be triggered accidentally.
+PID. Any session over 10 minutes (violent or not) requires an explicit
+"understood N minutes" typed confirmation, so a mistyped duration can't strand
+the user; in `--violent` mode the prompt prints a more prominent banner
+warning that off-task windows are killed and unsaved work in them is lost.
 
 ### drand time-lock stop signal
 
@@ -132,11 +134,46 @@ session-start path:
 At deadline, `focus_sudo_unlock` checks the drand API; if the round has
 published it removes the lock files and re-adds the user to `sudo`.
 
+#### Offline unlock procedure (QR + browser-side decrypt)
+
 When the machine has no internet at deadline, `focus_sudo_unlock_offline`
-shows a terminal QR pointing at `unlock.html?r=<round>&ct=<ct>`. Your phone
-fetches the beacon and decrypts the passcode; you type it into the
-terminal, the script constant-time compares against the stored copy, and
-unlocks.
+falls back to a phone-as-internet recovery flow. The dev box stays offline;
+only the phone needs network. Step by step:
+
+1. On the locked machine, the user runs `focus_show_unlock_qr` (no sudo
+   required — the script reads only the round number and ciphertext, both
+   of which are public). It renders a terminal QR encoding the URL
+   `${FOCUS_UNLOCK_URL_BASE}?r=<round>&ct=<hex_ciphertext>`. The default
+   base URL is `https://morganrivers.nfshost.com/unlock.html`; the
+   installer accepts `FOCUS_UNLOCK_URL_BASE=...` so users can host their
+   own copy and remove the dependency on the project author's host.
+2. The user scans the QR with their phone. `unlock.html` is a static
+   single-page module: it parses `r` and `ct` from the query string, polls
+   `https://api.drand.sh/<chain-hash>/public/<round>` until that round
+   publishes (retrying every 3 s up to 120 attempts), then runs
+   `tlock-js`'s `decryptOnG2` in the browser to decrypt the ciphertext
+   using the published beacon signature. The recovered plaintext (an
+   8-hex-char passcode) is rendered on the phone screen.
+3. The user types the passcode back into the terminal on the locked
+   machine. `focus_sudo_unlock_offline` constant-time compares the typed
+   string against the copy stored at `/var/lib/focus_guard/session/passcode`
+   (mode 600, root-owned). On a match it removes the session sudoers
+   fragment and re-adds the user to the `sudo` group.
+
+Two properties of this flow are worth being explicit about:
+
+- **No secrets ever transit the network.** The QR contains only the round
+  number and the tlock ciphertext, both of which are public. The passcode
+  exists in two places — encrypted inside the ciphertext (decryptable only
+  after the round publishes) and plaintext on the locked machine (root-
+  readable only). The phone derives the passcode locally from the public
+  beacon; the dev box never sees the phone.
+- **The phone can't unlock early.** `unlock.html` blocks on
+  `api.drand.sh/.../public/<round>` returning 200, which it will not
+  before the deadline because drand's threshold-BLS signing is distributed
+  across operators the user does not control. Editing the system clock,
+  blocking DNS, or running `unlock.html` on a faster computer doesn't
+  help — the round has to actually publish.
 
 The crypto pipeline (`tlock-js` for encrypt/decrypt, the drand chain
 pubkey, and the matching beacon round) is self-tested at install time
@@ -192,11 +229,3 @@ at install time via `sed`. This keeps the repo clean of any specific user's
 identity (`grep dmrivers focus_guard/` should be empty) and makes the same
 codebase work for any single-user X11 + systemd machine.
 
-## What focus_guard explicitly does NOT do
-
-- Wayland.
-- Multi-user / multi-seat.
-- Run on macOS or Windows.
-- Block specific apps (it observes; it doesn't preempt).
-- Promise that a determined user can't break out. The bar is "annoying enough
-  to keep me on task," not "unbeatable adversarial security."
