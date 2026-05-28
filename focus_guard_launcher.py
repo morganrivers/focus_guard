@@ -2,6 +2,7 @@
 """focus_guard launcher — start a timed focus session with screen-lock enforcement."""
 
 import argparse
+import json
 import os
 import pwd
 import re
@@ -39,6 +40,47 @@ PROJECT_DIR = CFG["FOCUS_DIR"]
 ENV_FILE = os.path.join(PROJECT_DIR, "focus_guard.env")
 LABELS_FILE = os.path.join(PROJECT_DIR, "focus_labels.txt")
 BACKDOOR_FILE = "/tmp/focus_guard_stop"
+KNOWN_TITLES_FILE = os.path.join(PROJECT_DIR, "known_titles.json")
+
+
+def _check_known_titles():
+    """If known_titles.json has entries, show them and ask to clear, keep, or cancel."""
+    try:
+        with open(KNOWN_TITLES_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception:
+        return
+
+    titles = data.get("on_task", [])
+    if not titles:
+        return
+
+    if not sys.stdin.isatty():
+        return
+
+    print()
+    print("Known on-task titles (auto-greenlit without CLIP check):")
+    for t in titles:
+        print(f"  {t!r}")
+    print()
+    print(f"  [c] Clear all  [k] Keep  [anything else] Cancel and edit {KNOWN_TITLES_FILE}")
+    try:
+        answer = input("  > ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\nAborted.")
+        sys.exit(1)
+    if answer == "c":
+        with open(KNOWN_TITLES_FILE, "w") as f:
+            json.dump({"on_task": []}, f, indent=2)
+        print("Cleared.")
+    elif answer == "k":
+        print("Keeping existing titles.")
+    else:
+        print(f"Exiting — edit {KNOWN_TITLES_FILE} then re-run.")
+        sys.exit(0)
+    print()
 
 
 def _format_duration(seconds: float) -> str:
@@ -60,6 +102,7 @@ def confirm_long_session(secs: int):
     expected = f"understood {duration_str}"
     print()
     print(f"  Long focus session — your screen will be locked when off-task.")
+    print(f"  Warning: sudo access will be revoked for that time period.")
     print(f"  Session length: {duration_str}")
     print(f"  Type exactly to confirm: {expected}")
     while True:
@@ -107,7 +150,12 @@ def main():
                        help="Stop at a specific time today e.g. 17:55")
     parser.add_argument("--system-time", action="store_true",
                         help="Use system clock instead of drand beacon (allows offline use)")
+    parser.add_argument("--off-task-minutes", type=float, default=None, metavar="MIN",
+                        help="Minutes of consecutive off-task time before locking/killing (default: 1.0). Brief glances under this threshold are tolerated.")
     args = parser.parse_args()
+
+    if args.off_task_minutes is not None and args.off_task_minutes < 0:
+        sys.exit(f"--off-task-minutes must be non-negative, got {args.off_task_minutes}")
 
     if args.timer:
         duration_str = " ".join(args.timer)
@@ -125,6 +173,7 @@ def main():
         if secs <= 0:
             sys.exit("Stop time is in the past.")
 
+    _check_known_titles()
     confirm_long_session(secs)
 
     stop_str = stop_time.strftime("%H:%M:%S")
@@ -146,6 +195,8 @@ def main():
         f.write(f"FOCUS_STOP_TIME={stop_str}\n")
         if args.system_time:
             f.write("FOCUS_USE_SYSTEM_TIME=true\n")
+        if args.off_task_minutes is not None:
+            f.write(f"FOCUS_OFF_TASK_MINUTES={args.off_task_minutes}\n")
 
     subprocess.run(["sudo", "systemctl", "restart", "focus_guard.service"], check=True)
 

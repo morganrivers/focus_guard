@@ -52,8 +52,16 @@ Optional environment overrides:
 focus_guard --timer 2h
 focus_guard --time 17:30
 focus_guard --timer 90 minutes
-focus_guard --timer 25 minutes --system-time   # offline-friendly
+focus_guard --timer 25 minutes --system-time           # offline-friendly
+focus_guard --timer 2h --off-task-minutes 0.5          # lock after 30s off-task
+focus_guard --timer 2h --off-task-minutes 0            # lock on first off-task check
 ```
+
+`--off-task-minutes` (default `1.0`) sets how long you can be continuously
+off-task before the screen locks (or the window is killed in `--violent` mode).
+Brief glances under the threshold are tolerated — useful so a momentary task
+switch (~10s) doesn't immediately lock the screen. The threshold is also
+settable via `FOCUS_OFF_TASK_MINUTES` in the env file.
 
 The launcher writes the deadline to `$FOCUS_DIR/focus_guard.env` and restarts
 `focus_guard.service` via sudo. The session ends when the configured drand

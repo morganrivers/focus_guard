@@ -9,13 +9,17 @@
 # off-task label.
 
 [on_task]
-content on screen relating to forecasting or statistical models
-presentation or slide editor open on screen
-programming work related to forecasting
-content relating to writing a thesis
+content on screen relating to coding forecasting_iati and outcome tags
+code editor
+chatbot content relating to forecasting
+editing a document with libreoffice about executive summary
+gathering information relating to international aid
 
 [off_task]
-programming work unrelated to forecasting
+
+content relating to writing a thesis
+terminal screen with code open relating to emojis 
+terminal screen with code open relating to kitchensearch
 social media feed or news website
 video streaming or entertainment website
 online shopping website

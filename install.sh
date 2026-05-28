@@ -317,10 +317,20 @@ chown "$FOCUS_USER":"$FOCUS_USER" "$FOCUS_BIN/focus_guard"
 echo ""
 echo "Done."
 USER_PATH="$(sudo -u "$FOCUS_USER" bash -lc 'printf %s "$PATH"' 2>/dev/null || echo "")"
+_path_ok=false
 case ":$USER_PATH:" in
-    *":$FOCUS_BIN:"*) ;;
-    *) echo "Note: $FOCUS_BIN is not on $FOCUS_USER's \$PATH. Add it to use the focus_guard command." ;;
+    *":$FOCUS_BIN:"*) _path_ok=true ;;
 esac
+# Also check profile files — Ubuntu's default .profile adds ~/.local/bin when it exists,
+# so bash -lc under sudo often misses it even though it will be on PATH in a real session.
+grep -qsE '\.local/bin' \
+    "$FOCUS_USER_HOME/.profile" \
+    "$FOCUS_USER_HOME/.bash_profile" \
+    "$FOCUS_USER_HOME/.bashrc" \
+    "$FOCUS_USER_HOME/.zshrc" 2>/dev/null && _path_ok=true
+if ! $_path_ok; then
+    echo "Note: $FOCUS_BIN is not on $FOCUS_USER's \$PATH. Add it to use the focus_guard command."
+fi
 echo "Run:"
 echo "  focus_guard --timer 1h"
 echo "Backdoor (intentional, while system stabilizes):"

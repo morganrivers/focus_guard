@@ -4,10 +4,24 @@
 # steer this into running a different zenity dialog (e.g. --text-info to leak
 # files the desktop user can read). Exit codes match zenity: 0=Yes, 1=No, 5=timeout.
 set -u
-if [ "$#" -ne 1 ]; then
-    echo "focus_zenity: expected exactly one arg (window title)" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 3 ]; then
+    echo "focus_zenity: expected 1-3 args (window title, [allowance info], [snooze label])" >&2
     exit 2
 fi
+
+ALLOWANCE_LINE="${2:-}"
+if [ -n "$ALLOWANCE_LINE" ]; then
+    ALLOWANCE_LINE="
+$ALLOWANCE_LINE"
+fi
+
+SNOOZE_LABEL="${3:-}"
+SNOOZE_ARG=()
+if [ -n "$SNOOZE_LABEL" ]; then
+    SNOOZE_ARG=(--extra-button "$SNOOZE_LABEL")
+fi
+
+TIMEOUT=25
 
 exec env \
     DISPLAY=:0 \
@@ -18,7 +32,10 @@ exec env \
 
 Is this window on-task?
 
-$1" \
+$1${ALLOWANCE_LINE}
+
+Auto-locks in ${TIMEOUT}s if dismissed or no response." \
         --ok-label="Yes (on-task)" \
         --cancel-label="No (lock me)" \
-        --timeout=25
+        "${SNOOZE_ARG[@]}" \
+        --timeout="$TIMEOUT"

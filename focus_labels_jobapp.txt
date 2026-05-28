@@ -1,0 +1,27 @@
+# focus_guard labels — natural-language phrases used by CLIP to classify what's
+# on screen. Edit this file, save, then start (or restart) a focus session;
+# labels are re-parsed on every session start.
+#
+# Lines starting with '#' and blank lines are ignored. Each non-empty line
+# inside a section is one label. Phrases work better than single words.
+#
+# A check passes if the highest-scoring on-task label beats the highest-scoring
+# off-task label.
+
+[on_task]
+content on screen relating to applying to a research fellow position for coefficient giving
+linkedin page or resume editing
+chatbot questions about job application or cost-effectiveness
+performing an assignment on google docs related to vaccines
+performing an assignment on google sheets related to vaccines
+
+[off_task]
+content relating to writing a thesis
+terminal screen with code open
+programming work with terminals
+social media feed or news website
+video streaming or entertainment website
+online shopping website
+idle desktop with no active work
+chat or messaging application
+video game

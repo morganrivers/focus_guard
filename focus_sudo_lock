@@ -32,7 +32,11 @@ if [ -n "$PUBKEY" ]; then
 fi
 
 gpasswd -d "$FOCUS_USER" sudo 2>/dev/null || true
+# !ALL overrides any direct (ALL:ALL) ALL entry in /etc/sudoers — sudo uses the
+# last matching rule, so !ALL here denies everything, then the specific allows
+# below re-grant only the unlock commands.
 cat > "/etc/sudoers.d/${FOCUS_USER}_focus" <<SUDOEOF
+$FOCUS_USER ALL=(ALL) !ALL
 $FOCUS_USER ALL=(root) NOPASSWD: /usr/local/bin/focus_sudo_unlock
 $FOCUS_USER ALL=(root) NOPASSWD: /usr/local/bin/focus_sudo_unlock_offline
 SUDOEOF
