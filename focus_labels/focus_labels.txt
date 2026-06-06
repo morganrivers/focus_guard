@@ -1,0 +1,28 @@
+# focus_guard labels — natural-language phrases used by CLIP to classify what's
+# on screen. Edit this file, save, then start (or restart) a focus session;
+# labels are re-parsed on every session start.
+#
+# Lines starting with '#' and blank lines are ignored. Each non-empty line
+# inside a section is one label. Phrases work better than single words.
+#
+# A check passes if the highest-scoring on-task label beats the highest-scoring
+# off-task label.
+
+[on_task]
+sublime editor with corr_aggregate_significance.py file open
+sublime editor with plot_corr_heatmaps.py file open
+chatgpt interface asking questions about statistics or code relating to statistical analysis
+claude ai interface asking questions about statistics or code relating to statistical analysis
+[off_task]
+
+terminal screen with code open relating to emojis 
+terminal screen with code open relating to kitchensearch
+terminal screen with code open relating to focus_guard
+terminal screen with code open relating to bluetooth
+terminal screen with code open relating to system configuration
+social media feed or news website
+video streaming or entertainment website
+online shopping website
+idle desktop with no active work
+chat or messaging application
+video game

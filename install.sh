@@ -49,7 +49,7 @@ if [ "${1:-}" = "uninstall" ]; then
 
     if [ -d "$FOCUS_DIR" ]; then
         echo ""
-        echo "$FOCUS_DIR contains the venv and the CLIP models (~600 MB to redownload)."
+        echo "$FOCUS_DIR contains the venv and bundled models."
         read -r -p "Delete it? [y/N] " ans < /dev/tty || ans="n"
         if [ "${ans:-n}" = "y" ] || [ "${ans:-n}" = "Y" ]; then
             rm -rf "$FOCUS_DIR"
@@ -92,7 +92,7 @@ fi
 echo "Installing focus_guard for user '$FOCUS_USER' to $FOCUS_DIR"
 
 # ── 2. system-package PATH check (no apt-get) ────────────────────────────────
-REQUIRED_BINS=(scrot notify-send zenity node npm python3 xhost loginctl systemctl curl chown useradd visudo)
+REQUIRED_BINS=(scrot notify-send zenity node npm python3 xhost loginctl systemctl curl chown useradd visudo xprintidle)
 MISSING=()
 for b in "${REQUIRED_BINS[@]}"; do
     command -v "$b" >/dev/null 2>&1 || MISSING+=("$b")
@@ -104,7 +104,7 @@ if [ "${#MISSING[@]}" -gt 0 ]; then
     echo "Missing required tools: ${MISSING[*]}" >&2
     echo "" >&2
     echo "Install them and re-run. On Debian/Ubuntu:" >&2
-    echo "  sudo apt-get install -y scrot libnotify-bin zenity nodejs npm python3-pip python3-venv x11-xserver-utils curl" >&2
+    echo "  sudo apt-get install -y scrot libnotify-bin zenity nodejs npm python3-pip python3-venv x11-xserver-utils curl xprintidle" >&2
     echo "" >&2
     echo "On Fedora:" >&2
     echo "  sudo dnf install -y scrot libnotify zenity nodejs npm python3-pip python3-virtualenv xorg-x11-server-utils curl" >&2
@@ -127,7 +127,8 @@ sudo -u "$FOCUS_USER" mkdir -p "$FOCUS_DIR" "$FOCUS_BIN"
 
 if [ "$SOURCE_DIR" != "$FOCUS_DIR" ]; then
     SRC_FILES=(
-        focus_guard.py focus_guard_launcher.py focus_guard.service
+        focus_guard.py focus_guard_launcher.py focus_guard_common.py focus_guard.service
+        _minilm_text.py _nomic_text.py
         focus_lock focus_unlock focus_notify focus_zenity focus_kill_window
         focus_session_init focus_show_unlock_qr focus_sudo_lock focus_sudo_unlock
         focus_sudo_unlock_backdoor focus_sudo_unlock_offline
@@ -143,10 +144,16 @@ if [ "$SOURCE_DIR" != "$FOCUS_DIR" ]; then
         sudo -u "$FOCUS_USER" rm -rf "$FOCUS_DIR/tests"
         sudo -u "$FOCUS_USER" cp -r "$SOURCE_DIR/tests" "$FOCUS_DIR/tests"
     fi
-    # Labels file is user-editable — only seed it if not already present so
-    # reinstalling doesn't clobber customized phrases.
-    if [ -e "$SOURCE_DIR/focus_labels.txt" ] && [ ! -e "$FOCUS_DIR/focus_labels.txt" ]; then
+    if [ -d "$SOURCE_DIR/data" ]; then
+        sudo -u "$FOCUS_USER" rm -rf "$FOCUS_DIR/data"
+        sudo -u "$FOCUS_USER" cp -r "$SOURCE_DIR/data" "$FOCUS_DIR/data"
+    fi
+    if [ -e "$SOURCE_DIR/focus_labels.txt" ]; then
         sudo -u "$FOCUS_USER" cp "$SOURCE_DIR/focus_labels.txt" "$FOCUS_DIR/focus_labels.txt"
+    fi
+    if [ -d "$SOURCE_DIR/focus_labels" ]; then
+        sudo -u "$FOCUS_USER" mkdir -p "$FOCUS_DIR/focus_labels"
+        sudo -u "$FOCUS_USER" cp -r "$SOURCE_DIR/focus_labels/." "$FOCUS_DIR/focus_labels/"
     fi
 fi
 
@@ -162,17 +169,28 @@ sudo -u "$FOCUS_USER" "$FOCUS_VENV/bin/pip" install --quiet -r "$FOCUS_DIR/requi
 echo "Installing Node dependencies..."
 sudo -u "$FOCUS_USER" bash -c "cd '$FOCUS_DIR' && npm install --silent --no-audit --no-fund"
 
-# ── 5. download CLIP ONNX models into $FOCUS_DIR/models/ ─────────────────────
-# fastembed pulls Qdrant/clip-ViT-B-32-text + Qdrant/clip-ViT-B-32-vision
-# (~340 MB combined). Cached inside FOCUS_DIR so the chown lock applies.
-sudo -u "$FOCUS_USER" mkdir -p "$FOCUS_DIR/models"
-echo "Fetching CLIP ONNX models (~340 MB, one-time)..."
+# ── 5. verify bundled MiniLM ONNX model ──────────────────────────────────────
+MINILM_DIR="$FOCUS_DIR/data/models/all-MiniLM-L6-v2-onnx"
+if [ ! -f "$MINILM_DIR/model.onnx" ] || [ ! -f "$MINILM_DIR/tokenizer.json" ]; then
+    echo "ERROR: MiniLM model files missing at $MINILM_DIR" >&2
+    echo "Expected data/models/all-MiniLM-L6-v2-onnx/{model.onnx,tokenizer.json} in the source tree." >&2
+    exit 1
+fi
+NOMIC_DIR="$FOCUS_DIR/data/models/nomic-embed-text-v1-onnx-int8"
+if [ ! -f "$NOMIC_DIR/model_quantized.onnx" ] || [ ! -f "$NOMIC_DIR/tokenizer.json" ]; then
+    echo "ERROR: Nomic model files missing at $NOMIC_DIR" >&2
+    echo "Expected data/models/nomic-embed-text-v1-onnx-int8/{model_quantized.onnx,tokenizer.json} in the source tree." >&2
+    exit 1
+fi
+echo "MiniLM and Nomic models present."
 sudo -u "$FOCUS_USER" "$FOCUS_VENV/bin/python" - <<PYEOF
-from fastembed import TextEmbedding, ImageEmbedding
-cache = "$FOCUS_DIR/models"
-TextEmbedding(model_name="Qdrant/clip-ViT-B-32-text", cache_dir=cache)
-ImageEmbedding(model_name="Qdrant/clip-ViT-B-32-vision", cache_dir=cache)
-print("CLIP models cached.")
+import sys
+sys.path.insert(0, "$FOCUS_DIR")
+import _minilm_text, _nomic_text
+_minilm_text.load().embed(["warmup"])
+print("MiniLM smoke test passed.")
+_nomic_text.load().embed(["warmup"])
+print("Nomic smoke test passed.")
 PYEOF
 
 # ── 6. write /etc/focus_guard.conf ───────────────────────────────────────────

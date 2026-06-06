@@ -9,17 +9,17 @@
 # off-task label.
 
 [on_task]
-content on screen relating to coding forecasting_iati and outcome tags
-code editor
-chatbot content relating to forecasting
-editing a document with libreoffice about executive summary
-gathering information relating to international aid
-
+sublime editor with report.tex file open
+evince deval_writeup/tex/report.pdf with statistical factors project success
+chatgpt interface asking questions about statistics or code relating to statistical analysis
+claude ai interface asking questions about statistics or code relating to statistical analysis
+firefox with thesis.pdf open
 [off_task]
-
-content relating to writing a thesis
 terminal screen with code open relating to emojis 
 terminal screen with code open relating to kitchensearch
+terminal screen with code open relating to focus_guard
+terminal screen with code open relating to bluetooth
+terminal screen with code open relating to system configuration
 social media feed or news website
 video streaming or entertainment website
 online shopping website

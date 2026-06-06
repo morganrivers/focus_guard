@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Focus guard: CLIP screenshot check + drand tlock stop signal + backdoor."""
+"""Focus guard: MiniLM+tesseract screenshot check + drand tlock stop signal + backdoor."""
 
 import argparse
-import pwd
+import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -10,79 +11,50 @@ import time
 import sys
 import os
 import json
-import re
 import traceback
 from datetime import datetime, date
 import numpy as np
 import requests
 import pytesseract
 from PIL import Image
-from fastembed import ImageEmbedding, TextEmbedding
+import _minilm_text
+import _nomic_text
+from focus_guard_common import (
+    CFG, PROJECT_DIR, BACKDOOR_FILE, KNOWN_TITLES_FILE, LABELS_FILE,
+    _format_duration, confirm_long_session,
+    DEFAULT_ON_TASK_LABELS, DEFAULT_OFF_TASK_LABELS, load_labels,
+)
 
-
-def _load_conf() -> dict:
-    cfg: dict = {}
-    path = os.environ.get("FOCUS_CONF", "/etc/focus_guard.conf")
-    if os.path.isfile(path):
-        with open(path) as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                k, v = line.split("=", 1)
-                cfg[k.strip()] = v.strip().strip('"').strip("'")
-    cfg.setdefault(
-        "FOCUS_USER",
-        os.environ.get("SUDO_USER") or pwd.getpwuid(os.geteuid()).pw_name,
-    )
-    cfg.setdefault("FOCUS_DIR", os.path.dirname(os.path.realpath(__file__)))
-    cfg.setdefault(
-        "FOCUS_UNLOCK_URL_BASE",
-        "https://morganrivers.nfshost.com/unlock.html",
-    )
-    cfg.setdefault("FOCUS_VENV", os.path.join(cfg["FOCUS_DIR"], ".venv"))
-    return cfg
-
-
-CFG = _load_conf()
+try:
+    from fastembed import ImageEmbedding, TextEmbedding as _ClipTextEmbedding
+    _FASTEMBED_AVAILABLE = True
+except ImportError:
+    _FASTEMBED_AVAILABLE = False
 
 # --- Config ---
-PROJECT_DIR = CFG["FOCUS_DIR"]
 DEV_USER = CFG["FOCUS_USER"]
 LEARNING_MODE = True          # True: ask via zenity when off-task threshold crossed; False: just use saved list
-KNOWN_TITLES_FILE = os.path.join(PROJECT_DIR, "known_titles.json")
-LABELS_FILE = os.path.join(PROJECT_DIR, "focus_labels.txt")
 ZENITY_TITLE_BUDGET = 3       # max unique window titles to ask about per session (non-rolling mode)
 ROLLING_ALLOWANCE = True      # True: token-bucket allowances; False: fixed ZENITY_TITLE_BUDGET
 ALLOWANCE_MAX = 3             # max allowances held at once
 ALLOWANCE_EARN_MINUTES = 10   # on-task minutes needed to earn +1 allowance
 CONSECUTIVE_ON_TASK_REQUIRED = 2  # consecutive on-task checks needed to reset the off-task streak
+CONFIDENT_OFF_TASK_MARGIN = -0.15  # margin below this skips the allowance/zenity dialog entirely
+RECENT_ON_TASK_MAX = 10           # recent on-task (title+class) records retained for refocus/green-light
+RECENT_REFOCUS_CANDIDATES = 3     # top-N most recent considered when picking a refocus target
 CAPTURE_DIR = CFG.get("FOCUS_CAPTURE_DIR", os.environ.get("FOCUS_CAPTURE_DIR", ""))  # set to save screenshots
+BENCHMARK_DIR = os.path.expanduser("~/Code/focus_guard_benchmark")
+BENCHMARK_MAX = 100
+BENCHMARK_COOLDOWN_SEC = 300  # skip re-capture of same title within this window
 
-# Fallback labels used only when LABELS_FILE is missing — the installed copy
-# of focus_labels.txt is the source of truth users edit between sessions.
-DEFAULT_ON_TASK_LABELS = [
-    "content on screen relating to forecasting or statistical models",
-    "presentation or slide editor open on screen",
-    "programming work related to forecasting",
-    "content relating to writing a thesis",
-]
-DEFAULT_OFF_TASK_LABELS = [
-    "programming work unrelated to forecasting",
-    "social media feed or news website",
-    "video streaming or entertainment website",
-    "online shopping website",
-    "idle desktop with no active work",
-    "chat or messaging application",
-    "video game",
-]
 ON_TASK_LABELS: list[str] = []
 OFF_TASK_LABELS: list[str] = []
 CHECK_INTERVAL = 15
 DRAND_CHECK_INTERVAL = 30
+IDLE_THRESHOLD_SEC = 180.0
+IDLE_NOTIFY_COOLDOWN_SEC = 60.0
 SNOOZE_DURATION_SEC = float(os.environ.get("FOCUS_SNOOZE_DURATION_MIN", "3")) * 60
 SNOOZE_EARN_SEC     = float(os.environ.get("FOCUS_SNOOZE_EARN_MIN",     "5")) * 60
-BACKDOOR_FILE = "/tmp/focus_guard_stop"
 BAR_FILE = "/tmp/i3_focus"
 
 DRAND_API = "https://api.drand.sh"
@@ -101,65 +73,37 @@ QUICKNET_PUBKEY = (
 def log(msg: str):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
-# --- Labels ---
-
-def load_labels() -> tuple[list[str], list[str]]:
-    """Parse LABELS_FILE; fall back to defaults if it's missing.
-
-    Format: '[on_task]' / '[off_task]' section headers, one label per line,
-    '#' comments and blank lines ignored. A missing file is normal on first
-    run (defaults used); empty sections raise so the user notices the typo
-    before a session runs with broken classification.
-    """
-    if not os.path.isfile(LABELS_FILE):
-        log(f"LABELS — file not found at {LABELS_FILE}, using built-in defaults")
-        return list(DEFAULT_ON_TASK_LABELS), list(DEFAULT_OFF_TASK_LABELS)
-
-    sections: dict[str, list[str]] = {"on_task": [], "off_task": []}
-    current: str | None = None
-    with open(LABELS_FILE) as f:
-        for lineno, raw in enumerate(f, 1):
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("[") and line.endswith("]"):
-                name = line[1:-1].strip().lower()
-                if name not in sections:
-                    raise ValueError(f"{LABELS_FILE}:{lineno}: unknown section '[{name}]' (expected [on_task] or [off_task])")
-                current = name
-                continue
-            if current is None:
-                raise ValueError(f"{LABELS_FILE}:{lineno}: label '{line}' before any [on_task]/[off_task] section")
-            sections[current].append(line)
-
-    if not sections["on_task"] or not sections["off_task"]:
-        raise ValueError(f"{LABELS_FILE}: both [on_task] and [off_task] must contain at least one label")
-    return sections["on_task"], sections["off_task"]
-
 # --- Known titles ---
 
-def load_known_titles() -> list[str]:
+def load_recent_on_task() -> list[dict]:
     try:
         with open(KNOWN_TITLES_FILE) as f:
-            return json.load(f).get("on_task", [])
+            data = json.load(f)
     except FileNotFoundError:
         return []
     except Exception:
         return []
+    items = data.get("recent_on_task", [])
+    return [x for x in items if isinstance(x, dict) and x.get("title")]
 
-def save_known_title(title: str):
+def record_on_task(title: str, wm_class: str, score: float):
+    if not title:
+        return
     try:
-        try:
-            with open(KNOWN_TITLES_FILE) as f:
-                data = json.load(f)
-        except Exception:
-            data = {"on_task": []}
-        if title not in data["on_task"]:
-            data["on_task"].append(title)
+        items = load_recent_on_task()
+        items = [x for x in items
+                 if not (x.get("title") == title and x.get("wm_class", "") == wm_class)]
+        items.insert(0, {
+            "title": title,
+            "wm_class": wm_class,
+            "score": float(score),
+            "ts": time.time(),
+        })
+        items = items[:RECENT_ON_TASK_MAX]
         with open(KNOWN_TITLES_FILE, "w") as f:
-            json.dump(data, f, indent=2)
+            json.dump({"recent_on_task": items}, f, indent=2)
     except Exception as e:
-        log(f"KNOWN TITLES SAVE ERROR — {e}")
+        log(f"RECENT ON-TASK SAVE ERROR — {e}")
 
 def ask_user(window_title: str, allowances: int = 0, allowance_max: int = 0,
              snooze_available: bool = False, snooze_earn_remaining_sec: float = 0) -> bool | str | None:
@@ -207,14 +151,19 @@ def round_published(round_number: int) -> bool:
         log(f"drand check error: {e}")
         return False
 
-# --- Model (fastembed / ONNX CLIP) ---
+# --- Model ---
 
-CLIP_TEXT_MODEL = "Qdrant/clip-ViT-B-32-text"
+CLASSIFIER = "minilm"  # overridden by --classifier flag in main()
+
+_LABEL_EMBS   = None   # numpy array (N_labels, D), L2-normalized
+_MINILM_MODEL = None
+_NOMIC_MODEL  = None
+
+# ── CLIP (fastembed) — kept intact; only used when --classifier clip ──────────
+CLIP_TEXT_MODEL   = "Qdrant/clip-ViT-B-32-text"
 CLIP_VISION_MODEL = "Qdrant/clip-ViT-B-32-vision"
-MODELS_CACHE_DIR = os.path.join(PROJECT_DIR, "models")
-
-_LABEL_EMBS = None   # numpy array (N_labels, D), L2-normalized
-_TEXT_MODEL = None
+MODELS_CACHE_DIR  = os.path.join(PROJECT_DIR, "models")
+_TEXT_MODEL   = None
 _VISION_MODEL = None
 
 
@@ -223,21 +172,42 @@ def _l2_normalize(vec):
     return vec if n == 0 else (vec / n)
 
 
-def load_model():
-    """Load fastembed CLIP text + vision encoders and pre-compute label embeddings.
+def _load_minilm_model():
+    global _LABEL_EMBS, _MINILM_MODEL
+    _MINILM_MODEL = _minilm_text.load()
+    label_vecs = _MINILM_MODEL.embed(ON_TASK_LABELS + OFF_TASK_LABELS)
+    arr = label_vecs / np.linalg.norm(label_vecs, axis=1, keepdims=True)
+    _LABEL_EMBS = arr.astype(np.float32)
+    return _MINILM_MODEL
 
-    Returns a (text_model, vision_model) tuple kept for compatibility with the
-    existing call sites; module-level globals hold the embeddings.
-    """
+
+def _load_nomic_model():
+    global _LABEL_EMBS, _NOMIC_MODEL
+    _NOMIC_MODEL = _nomic_text.load()
+    label_vecs = _NOMIC_MODEL.embed(ON_TASK_LABELS + OFF_TASK_LABELS, query=False)
+    arr = label_vecs / np.linalg.norm(label_vecs, axis=1, keepdims=True)
+    _LABEL_EMBS = arr.astype(np.float32)
+    return _NOMIC_MODEL
+
+
+def _load_clip_model():
     global _LABEL_EMBS, _TEXT_MODEL, _VISION_MODEL
     os.makedirs(MODELS_CACHE_DIR, exist_ok=True)
-    _TEXT_MODEL = TextEmbedding(model_name=CLIP_TEXT_MODEL, cache_dir=MODELS_CACHE_DIR)
+    _TEXT_MODEL   = _ClipTextEmbedding(model_name=CLIP_TEXT_MODEL, cache_dir=MODELS_CACHE_DIR)
     _VISION_MODEL = ImageEmbedding(model_name=CLIP_VISION_MODEL, cache_dir=MODELS_CACHE_DIR)
     label_vecs = list(_TEXT_MODEL.embed(ON_TASK_LABELS + OFF_TASK_LABELS))
     arr = np.vstack([v.astype(np.float32) for v in label_vecs])
     arr = arr / np.linalg.norm(arr, axis=1, keepdims=True)
     _LABEL_EMBS = arr
     return (_TEXT_MODEL, _VISION_MODEL)
+
+
+def load_model():
+    if CLASSIFIER == "nomic":
+        return _load_nomic_model()
+    if CLASSIFIER == "clip":
+        return _load_clip_model()
+    return _load_minilm_model()
 
 def get_active_window_title() -> str:
     try:
@@ -259,6 +229,23 @@ def get_active_window_pid() -> int | None:
         return pid if pid >= 100 else None
     except Exception:
         return None
+
+def get_active_window_class() -> str:
+    try:
+        wid = subprocess.run(
+            ["xdotool", "getactivewindow"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+        if not wid:
+            return ""
+        out = subprocess.run(
+            ["xprop", "-id", wid, "WM_CLASS"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        m = re.search(r'"[^"]*",\s*"([^"]*)"', out)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
 
 _PNG_MAGIC = b'\x89PNG\r\n\x1a\n'
 
@@ -283,30 +270,45 @@ def take_screenshot(path: str) -> str:
     return title
 
 def check_on_task(model, image_path: str, window_title: str = "") -> tuple[bool, float, list]:
-    return _check_on_task_clip(model, image_path, window_title)
+    if CLASSIFIER == "nomic":
+        return _check_on_task_nomic(model, image_path, window_title)
+    if CLASSIFIER == "clip":
+        return _check_on_task_clip(model, image_path, window_title)
+    return _check_on_task_minilm(model, image_path, window_title)
 
-_STOPWORDS = {
-    "the", "a", "an", "and", "or", "of", "to", "in", "is", "it", "that",
-    "this", "for", "on", "with", "as", "at", "by", "be", "are", "was",
-    "from", "has", "have", "not", "but", "its", "if", "so", "do", "we",
-    "you", "i", "my", "your", "their", "our", "he", "she", "they", "his",
-}
+
+def _check_on_task_minilm(model, image_path: str, window_title: str = "") -> tuple[bool, float, list]:
+    ocr_text = _ocr_text(image_path)
+    text_signal = " ".join(p for p in [window_title, ocr_text] if p) or "empty screen"
+    vec = model.embed([text_signal])[0]
+    vec = _l2_normalize(vec)
+    scores = (_LABEL_EMBS @ vec).tolist()
+    all_labels = ON_TASK_LABELS + OFF_TASK_LABELS
+    labeled = list(zip(all_labels, scores))
+    best_on  = max(scores[:len(ON_TASK_LABELS)])
+    best_off = max(scores[len(ON_TASK_LABELS):])
+    return best_on > best_off, best_on - best_off, labeled
+
+
+def _check_on_task_nomic(model, image_path: str, window_title: str = "") -> tuple[bool, float, list]:
+    ocr_text = _ocr_text(image_path)
+    text_signal = " ".join(p for p in [window_title, ocr_text] if p) or "empty screen"
+    vec = model.embed([text_signal], query=True)[0]
+    vec = _l2_normalize(vec)
+    scores = (_LABEL_EMBS @ vec).tolist()
+    all_labels = ON_TASK_LABELS + OFF_TASK_LABELS
+    labeled = list(zip(all_labels, scores))
+    best_on  = max(scores[:len(ON_TASK_LABELS)])
+    best_off = max(scores[len(ON_TASK_LABELS):])
+    return best_on > best_off, best_on - best_off, labeled
+
 
 _OCR_CONFIG = "--oem 1 --psm 11"  # LSTM only, sparse text — fastest useful mode
 
 def _ocr_text(image_path: str) -> str:
     try:
-        img = Image.open(image_path).convert("L")  # grayscale
-        raw = pytesseract.image_to_string(img, config=_OCR_CONFIG)
-        words = re.findall(r"[a-zA-Z]{3,}", raw)
-        seen = set()
-        unique = []
-        for w in words:
-            lw = w.lower()
-            if lw not in _STOPWORDS and lw not in seen:
-                seen.add(lw)
-                unique.append(w)
-        return " ".join(unique[:60])
+        img = Image.open(image_path).convert("L")
+        return pytesseract.image_to_string(img, config=_OCR_CONFIG)
     except Exception:
         return ""
 
@@ -334,10 +336,31 @@ def _check_on_task_clip(model, image_path: str, window_title: str = "") -> tuple
 
 # --- actions ---
 
-def notify(title: str, message: str):
-    log(f"NOTIFY — sending: title={title!r} message={message!r}")
+_NOTIFY_HINTS: dict[str, list[str]] = {
+    "good": [
+        "--hint=string:bgcolor:#1e6b3a",
+        "--hint=string:fgcolor:#ffffff",
+        "--hint=string:frcolor:#27ae60",
+    ],
+    "warn": [
+        "--hint=string:bgcolor:#a04000",
+        "--hint=string:fgcolor:#ffffff",
+        "--hint=string:frcolor:#d35400",
+    ],
+    "lock": [
+        "--hint=string:bgcolor:#922b21",
+        "--hint=string:fgcolor:#ffffff",
+        "--hint=string:frcolor:#c0392b",
+    ],
+}
+
+def notify(title: str, message: str, hint: str = ""):
+    log(f"NOTIFY — sending: title={title!r} message={message!r} hint={hint!r}")
+    hint_args = _NOTIFY_HINTS.get(hint, [])
     result = subprocess.run([
-        "sudo", "-u", DEV_USER, "/usr/local/bin/focus_notify", "-u", "critical", "-t", "4000", title, message,
+        "sudo", "-u", DEV_USER, "/usr/local/bin/focus_notify",
+        "-u", "critical", "-t", "4000",
+        *hint_args, title, message,
     ], capture_output=True, text=True)
     if result.returncode != 0:
         log(f"NOTIFY ERROR — exit={result.returncode} stderr={result.stderr.strip()!r}")
@@ -376,7 +399,7 @@ def kill_window(pid: int):
         log(f"VIOLENT — kill failed (exit {result.returncode}): {result.stderr.strip()!r}, falling back to lock")
         lock_screen()
 
-def bar_write(intervals_on: int, intervals_off: int, start_time: datetime, stop_time: datetime, violent: bool = False):
+def bar_write(intervals_on: int, intervals_off: int, start_time: datetime, stop_time: datetime, violent: bool = False, on_task: bool | None = None):
     on_min = intervals_on * CHECK_INTERVAL / 60
     off_min = intervals_off * CHECK_INTERVAL / 60
     now = datetime.now()
@@ -387,8 +410,14 @@ def bar_write(intervals_on: int, intervals_off: int, start_time: datetime, stop_
     bar_width = 8
     filled = round(pct * bar_width)
     bar = "█" * filled + "░" * (bar_width - filled)
-    label = "focus†" if violent else "focus"
-    text = f"#a3be8c|{label}: {bar} {pct*100:.0f}% on={on_min:.1f}m off={off_min:.1f}m {remaining_min:.0f}m left"
+    base = "focus†" if violent else "focus"
+    if on_task is True:
+        color, label = "#a3be8c", f"{base} 🥹"
+    elif on_task is False:
+        color, label = "#d08770", f"⚠️ {base}"
+    else:
+        color, label = "#ebcb8b", base
+    text = f"{color}|{label}: {bar} {pct*100:.0f}% on={on_min:.1f}m off={off_min:.1f}m {remaining_min:.0f}m left"
     try:
         with open(BAR_FILE, "w") as f:
             f.write(text)
@@ -401,6 +430,114 @@ def bar_clear():
         os.unlink(BAR_FILE)
     except OSError:
         pass
+
+def get_idle_seconds() -> float:
+    try:
+        result = subprocess.run(["xprintidle"], capture_output=True, text=True, timeout=5)
+        return int(result.stdout.strip()) / 1000.0
+    except Exception:
+        return 0.0
+
+def _i3_focus(wid: str) -> bool:
+    """Send i3 focus and verify the active window actually became `wid`.
+
+    i3-msg returncode reports command parse success, not effective focus —
+    a queued FocusIn from a closing modal (e.g. zenity) can clobber us
+    moments later. Verify; retry once if the focus didn't stick.
+    """
+    try:
+        target = int(wid)
+    except ValueError:
+        return False
+    for _ in range(2):
+        try:
+            result = subprocess.run(
+                ["i3-msg", f"[id={wid}] focus"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode != 0:
+                return False
+        except FileNotFoundError:
+            return False
+        except Exception:
+            return False
+        time.sleep(0.15)
+        try:
+            active = subprocess.run(
+                ["xdotool", "getactivewindow"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            if active and int(active) == target:
+                return True
+        except Exception:
+            return False
+    return False
+
+def _wm_class_of(wid: str) -> str:
+    try:
+        out = subprocess.run(
+            ["xprop", "-id", wid, "WM_CLASS"],
+            capture_output=True, text=True, timeout=5,
+        ).stdout
+        m = re.search(r'"[^"]*",\s*"([^"]*)"', out)
+        return m.group(1) if m else ""
+    except Exception:
+        return ""
+
+def _find_window(title: str, wm_class: str) -> str | None:
+    """Find a window by exact title and (if given) exact WM_CLASS, across all i3 workspaces.
+
+    xdotool 3.x cannot combine --name and --class in one search, so we search by
+    name and verify class via xprop. --onlyvisible is intentionally omitted: in
+    i3, windows on non-current workspaces are unmapped and would be filtered out.
+    """
+    if not title:
+        return None
+    try:
+        result = subprocess.run(
+            ["xdotool", "search", "--name", f"^{re.escape(title)}$"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            return None
+        for wid in result.stdout.strip().split():
+            if not wm_class or _wm_class_of(wid) == wm_class:
+                return wid
+        return None
+    except Exception:
+        return None
+
+def focus_known_on_task_window() -> bool:
+    recent = load_recent_on_task()
+    if not recent:
+        log("IDLE — no recent on-task windows to switch to")
+        return False
+    candidates = recent[:RECENT_REFOCUS_CANDIDATES]
+    visible: list[tuple[dict, str]] = []
+    for entry in candidates:
+        wid = _find_window(entry.get("title", ""), entry.get("wm_class", ""))
+        if wid:
+            visible.append((entry, wid))
+    if not visible:
+        log(f"IDLE — no visible window among top {RECENT_REFOCUS_CANDIDATES} recent on-task entries")
+        return False
+    best_entry, best_wid = max(visible, key=lambda v: v[0].get("score", 0.0))
+    title = best_entry.get("title", "")
+    wm_class = best_entry.get("wm_class", "")
+    score = best_entry.get("score", 0.0)
+    via = "i3" if _i3_focus(best_wid) else None
+    if via is None:
+        try:
+            subprocess.run(
+                ["xdotool", "windowactivate", "--sync", best_wid],
+                capture_output=True, timeout=5, check=False,
+            )
+            via = "xdotool"
+        except Exception as e:
+            log(f"IDLE — error activating {title!r} class={wm_class!r}: {e}")
+            return False
+    log(f"IDLE — focused on-task window via {via}: {title!r} class={wm_class!r} score={score:.4f} (wid={best_wid})")
+    return True
 
 def lock_project():
     log("PROJECT — locking (chown to focusguard)...")
@@ -430,55 +567,14 @@ def unlock_sudo():
 
 def unlock_sudo_backdoor():
     log("SUDO — backdoor unlock (unconditional)...")
-    subprocess.run(["sudo", "/usr/local/bin/focus_sudo_unlock_backdoor"], check=False)
+    result = subprocess.run(["sudo", "/usr/local/bin/focus_sudo_unlock_backdoor"], capture_output=True, text=True)
+    if result.returncode == 0:
+        log("SUDO — backdoor unlock succeeded")
+        notify("Focus Guard — sudo restored", "Open a new terminal for sudo to take effect.", hint="good")
+    else:
+        log(f"SUDO — backdoor unlock FAILED (exit {result.returncode}): {result.stderr.strip()!r}")
 
 # --- main ---
-
-def _format_duration(seconds: float) -> str:
-    total_min = round(seconds / 60)
-    if total_min < 60:
-        return f"{total_min} minutes"
-    h, m = divmod(total_min, 60)
-    return f"{h} hours" if m == 0 else f"{h} hours {m} minutes"
-
-def confirm_long_session(remaining_seconds: float, violent: bool):
-    """Gate sessions over 10 minutes behind a typed confirmation.
-
-    Fires for any long session — locking or violent — so a mistyped duration
-    can't strand the user. In --violent mode prints an extra prominent
-    warning that off-task windows are killed (not just hidden behind a lock),
-    so a user who reflex-types the confirmation still sees the escalation.
-    """
-    if remaining_seconds <= 600:
-        return
-    if not sys.stdin.isatty():
-        log("CONFIRM — no tty, skipping long-session confirmation")
-        return
-    duration_str = _format_duration(remaining_seconds)
-    expected = f"understood {duration_str}"
-    print()
-    if violent:
-        bar = "*" * 64
-        print(f"  {bar}")
-        print(f"  *** VIOLENT MODE — kill -9 against off-task window PIDs   ***")
-        print(f"  *** Off-task windows are KILLED, not locked. Unsaved work ***")
-        print(f"  *** in those windows will be LOST. This is not a drill.   ***")
-        print(f"  {bar}")
-    else:
-        print(f"  Long focus session — your screen will be locked when off-task.")
-        print(f"  Warning: sudo access will be revoked for that time period.")
-    print(f"  Session length: {duration_str}")
-    print(f"  Type exactly to confirm: {expected}")
-    while True:
-        try:
-            response = input("  > ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print("\nAborted.")
-            sys.exit(1)
-        if response == expected:
-            print()
-            break
-        print(f"  Expected exactly: {expected!r}")
 
 def parse_stop_time(s: str) -> datetime:
     for fmt in ("%H:%M:%S", "%H:%M"):
@@ -501,12 +597,34 @@ def main():
         metavar="MIN",
         help="Minutes of consecutive off-task time before locking/killing (default: 1.0). Brief glances under this threshold are tolerated. Also settable via FOCUS_OFF_TASK_MINUTES env var.",
     )
+    parser.add_argument(
+        "--classifier",
+        choices=["minilm", "nomic", "clip"],
+        default="minilm",
+        help="Text classifier to use (default: minilm). 'clip' requires fastembed + CLIP models.",
+    )
+    parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help=f"Collect up to {BENCHMARK_MAX} screenshots+OCR into {BENCHMARK_DIR} for offline evaluation.",
+    )
+    parser.add_argument(
+        "--delay",
+        type=float,
+        default=0.0,
+        metavar="MIN",
+        help="Delay in minutes before enforcement begins (model loads immediately; locking starts after delay).",
+    )
     args = parser.parse_args()
 
     raw = args.stop_time or os.environ.get("FOCUS_STOP_TIME")
     violent = args.violent
 
-    global ALLOWANCE_MAX
+    global ALLOWANCE_MAX, CLASSIFIER
+    CLASSIFIER = args.classifier or os.environ.get("FOCUS_CLASSIFIER", "minilm")
+    if CLASSIFIER not in ("minilm", "nomic", "clip"):
+        log(f"FOCUS_CLASSIFIER invalid: {CLASSIFIER!r}, using minilm")
+        CLASSIFIER = "minilm"
     if args.allowances is not None:
         ALLOWANCE_MAX = args.allowances
 
@@ -544,35 +662,30 @@ def main():
 
     global ON_TASK_LABELS, OFF_TASK_LABELS
     ON_TASK_LABELS, OFF_TASK_LABELS = load_labels()
-    print(f"Labels file:  {LABELS_FILE}", flush=True)
-    print(f"  on-task ({len(ON_TASK_LABELS)}):  {ON_TASK_LABELS}", flush=True)
-    print(f"  off-task ({len(OFF_TASK_LABELS)}): {OFF_TASK_LABELS}", flush=True)
+    print(f"Labels:  {LABELS_FILE}", flush=True)
+    print(f"  On-task ({len(ON_TASK_LABELS)}):", flush=True)
+    for _lbl in ON_TASK_LABELS:
+        print(f"    + {_lbl}", flush=True)
+    print(f"  Off-task ({len(OFF_TASK_LABELS)}):", flush=True)
+    for _lbl in OFF_TASK_LABELS:
+        print(f"    - {_lbl}", flush=True)
+    print(flush=True)
 
-    print("Loading CLIP (fastembed)...", flush=True)
+    print(f"Loading classifier: {CLASSIFIER}...", flush=True)
     try:
         model = load_model()
-        # fastembed's vision model is lazy — encode a dummy image so a missing or
-        # corrupt model file surfaces here (loud notify) rather than as a swallowed
-        # error in the first real loop iteration.
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
-            smoke_path = f.name
-        try:
-            Image.new("RGB", (8, 8), color=(0, 0, 0)).save(smoke_path)
-            next(model[1].embed([smoke_path]))
-        finally:
-            try:
-                os.unlink(smoke_path)
-            except OSError:
-                pass
+        warmup_embed = model.embed if CLASSIFIER != "clip" else model[0].embed
+        warmup_embed(["warmup"])
     except Exception as e:
-        log(f"CLIP LOAD ERROR — {e}")
+        log(f"CLASSIFIER LOAD ERROR ({CLASSIFIER}) — {e}")
         traceback.print_exc()
         notify(
-            "Focus Guard — CLIP failed to load",
-            f"CLIP model not loaded: {e}. To re-download, delete {MODELS_CACHE_DIR} and restart focus_guard.service.",
+            f"Focus Guard — {CLASSIFIER} failed to load",
+            str(e),
+            hint="lock",
         )
         sys.exit(1)
-    print("CLIP loaded.", flush=True)
+    print(f"{CLASSIFIER} loaded.", flush=True)
 
     use_system_time = os.environ.get("FOCUS_USE_SYSTEM_TIME", "").lower() in ("1", "true", "yes")
 
@@ -583,20 +696,54 @@ def main():
         stop_round = round_for_time(stop_time)
         print(f"Stop round:   {stop_round} (drand quicknet, hardcoded constants)", flush=True)
 
-    notify("Focus Guard", f"Session started — ends at {stop_time.strftime('%H:%M:%S')}")
+    delay_sec = args.delay * 60.0
+
+    notify("Focus Guard", f"Session started — ends at {stop_time.strftime('%H:%M:%S')}" + (f" (enforcement in {args.delay:g}m)" if delay_sec > 0 else ""), hint="good")
 
     print(f"Stop time:    {stop_time.strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     print(f"Current time: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}", flush=True)
     remaining = (stop_time - datetime.now()).total_seconds()
     print(f"Remaining:    {remaining:.0f}s ({remaining/60:.1f}m)", flush=True)
     print(f"Backdoor:     touch {BACKDOOR_FILE}", flush=True)
-    print(f"Check interval: {CHECK_INTERVAL}s clip", flush=True)
-    print(f"Off-task threshold: {off_task_threshold_min:g}m before {'kill' if violent else 'lock'}", flush=True)
+    print(f"Check interval: {CHECK_INTERVAL}s {CLASSIFIER}+tesseract", flush=True)
+    print(f"Off-task threshold: {off_task_threshold_min:g}m before {'kill' if violent else 'refocus (lock if no on-task window)'}", flush=True)
     if ROLLING_ALLOWANCE:
         print(f"Allowances:   {ALLOWANCE_MAX} max, earn +1 per {ALLOWANCE_EARN_MINUTES}m on-task", flush=True)
     if CAPTURE_DIR:
         print(f"Captures:     saving to {CAPTURE_DIR}", flush=True)
+    if delay_sec > 0:
+        print(f"Start delay:  {args.delay:g}m", flush=True)
     print(flush=True)
+
+    if delay_sec > 0:
+        def _fmt_left(sec: float) -> str:
+            return f"{sec:.0f}s" if sec < 60 else _format_duration(sec)
+
+        _fixed = [10, 60, 120, 180, 300, 600, 900, 1800, 2700, 3600]
+        _hourly = [n * 3600 for n in range(2, int(delay_sec // 3600) + 1)]
+        _pending = sorted({t for t in _fixed + _hourly if t < delay_sec}, reverse=True)
+
+        notify("Focus Guard", f"Enforcement begins in {_fmt_left(delay_sec)}.", hint="warn")
+        log(f"START DELAY — {delay_sec:.0f}s total, {len(_pending)} reminder(s) queued")
+
+        deadline = time.time() + delay_sec
+        while True:
+            left = deadline - time.time()
+            if left <= 0:
+                break
+            while _pending and left <= _pending[0]:
+                t = _pending.pop(0)
+                notify("Focus Guard", f"Enforcement in {_fmt_left(t)}.", hint="warn")
+                log(f"START DELAY — notified at {t:.0f}s threshold")
+            try:
+                with open(BAR_FILE, "w") as f:
+                    f.write(f"#ebcb8b|focus: starting in {left:.0f}s")
+            except OSError:
+                pass
+            time.sleep(min(5.0, max(0.1, left)))
+
+        log("START DELAY — done, enforcement begins now")
+        notify("Focus Guard", "Enforcement starting now.", hint="warn")
 
     lock_project()
     sudo_locked = False
@@ -606,7 +753,7 @@ def main():
             # Encryption failed (node missing, tlock lib broken, etc.) — degrade to
             # system-time mode so the session still runs.
             log("DRAND — encryption setup failed, falling back to system-time mode")
-            notify("Focus Guard", "tlock unavailable — using system clock for this session")
+            notify("Focus Guard", "tlock unavailable — using system clock for this session", hint="warn")
             use_system_time = True
             stop_round = 0
             sudo_locked = lock_sudo(0, int(stop_time.timestamp()))
@@ -636,17 +783,24 @@ def main():
     backdoor_triggered = False
     off_streak_start: float | None = None  # wall-clock time the current off-task streak began
     consecutive_on_task = 0               # consecutive on-task checks; resets streak only after N
-    clip_failure_count = 0                # consecutive CLIP errors; resets on success
-    window_samples: list[str] = []        # window titles sampled between CLIP checks
+    clip_failure_count = 0                # consecutive inference errors; resets on success
+    window_samples: list[tuple[str, str]] = []  # (title, wm_class) pairs sampled between checks
     last_snooze_time: float | None = None  # wall-clock time snooze was last activated
     snooze_tokens: int = 0                # 0 or 1 — earned by on-task time, capped at 1
     on_task_sec_for_snooze: float = 0.0  # accumulates during on-task checks toward next earn
+    last_idle_notify_time: float | None = None
     exit_reason = "unknown"
+    bench_enabled = args.benchmark or os.environ.get("FOCUS_BENCHMARK", "").lower() in ("1", "true", "yes")
+    bench_count = 0
+    bench_seen: dict[str, float] = {}  # title -> last capture time
+    if bench_enabled:
+        os.makedirs(BENCHMARK_DIR, exist_ok=True)
+        log(f"BENCHMARK — enabled, saving up to {BENCHMARK_MAX} captures to {BENCHMARK_DIR}")
 
     def _signal_handler(signum, frame):
         sig_name = signal.Signals(signum).name
         log(f"SIGNAL — received {sig_name} ({signum}), exiting cleanly")
-        notify("Focus Guard — stopped", f"Received {sig_name} — session ended early")
+        notify("Focus Guard — stopped", f"Received {sig_name} — session ended early", hint="lock")
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _signal_handler)
@@ -670,7 +824,7 @@ def main():
             if use_system_time:
                 if datetime.now() >= stop_time:
                     log("System clock — session over")
-                    notify("Focus Guard", "Time's up!")
+                    notify("Focus Guard", "Time's up!", hint="good")
                     exit_reason = "timer_elapsed"
                     break
             elif now - last_drand_check >= DRAND_CHECK_INTERVAL:
@@ -678,7 +832,7 @@ def main():
                 log(f"DRAND — checking round {stop_round}...")
                 if round_published(stop_round):
                     log(f"DRAND — round {stop_round} published, session over")
-                    notify("Focus Guard", "Time's up!")
+                    notify("Focus Guard", "Time's up!", hint="good")
                     exit_reason = "drand_elapsed"
                     break
                 else:
@@ -689,7 +843,7 @@ def main():
 
             if _in_snooze and now - last_clip_check >= CHECK_INTERVAL:
                 _snooze_rem = last_snooze_time + SNOOZE_DURATION_SEC - now
-                log(f"SNOOZE — {_snooze_rem:.0f}s remaining, skipping CLIP")
+                log(f"SNOOZE — {_snooze_rem:.0f}s remaining, skipping inference")
                 try:
                     with open(BAR_FILE, "w") as f:
                         f.write(f"#ebcb8b|focus: snooze {_snooze_rem:.0f}s")
@@ -700,174 +854,222 @@ def main():
             if not _in_snooze and now - last_clip_check >= CHECK_INTERVAL:
                 if last_snooze_time is not None and now < last_snooze_time + SNOOZE_DURATION_SEC + CHECK_INTERVAL:
                     log("SNOOZE — ended, resuming normal checks")
-                check_count += 1
-                log(f"CLIP — check #{check_count} starting screenshot...")
-                path = None
-                try:
-                    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
-                        path = f.name
-                    os.unlink(path)  # let scrot create it fresh (won't overwrite existing file)
-                    take_screenshot(path)
-                    window_pid = get_active_window_pid() if violent else None
-                    if window_samples:
-                        _counts: dict[str, int] = {}
-                        for _s in window_samples:
-                            _counts[_s] = _counts.get(_s, 0) + 1
-                        win_title = max(_counts, key=lambda k: _counts[k])
-                        log(f"WINDOW — {win_title!r} (dominant: {_counts[win_title]}/{len(window_samples)} samples)  pid={window_pid}")
-                        window_samples.clear()
+                idle_sec = get_idle_seconds()
+                if idle_sec >= IDLE_THRESHOLD_SEC:
+                    if last_idle_notify_time is None or now - last_idle_notify_time >= IDLE_NOTIFY_COOLDOWN_SEC:
+                        idle_min = idle_sec / 60
+                        log(f"IDLE — {idle_sec:.0f}s of inactivity, sending encouragement")
+                        notify("Focus Guard — Keep going!", f"Inactive for {idle_min:.1f}m — time to focus!", hint="good")
+                        focus_known_on_task_window()
+                        last_idle_notify_time = now
                     else:
-                        win_title = get_active_window_title()
-                        log(f"WINDOW — {win_title!r} (no samples, live read)  pid={window_pid}")
-
-                    # Green-light: known on-task title skips CLIP entirely
-                    known_titles = load_known_titles()
-                    if win_title and win_title in known_titles:
-                        log(f"KNOWN TITLE — green-lit, skipping CLIP")
-                        on_task, margin, labeled = True, 1.0, [("known on-task title", 1.0)]
-                    else:
-                        ocr = _ocr_text(path)
-                        log(f"OCR — {len(ocr)} chars: {ocr[:120]!r}")
-                        log("CLIP — running inference...")
-                        on_task, margin, labeled = check_on_task(model, path, window_title=win_title)
-
-                    if on_task:
-                        intervals_on += 1
-                        consecutive_on_task += 1
-                        if consecutive_on_task >= CONSECUTIVE_ON_TASK_REQUIRED:
-                            off_streak_start = None
-                        if ROLLING_ALLOWANCE and allowances < ALLOWANCE_MAX:
-                            on_task_intervals_since_earned += 1
-                            earn_after = int(ALLOWANCE_EARN_MINUTES * 60 / CHECK_INTERVAL)
-                            if on_task_intervals_since_earned >= earn_after:
-                                allowances += 1
-                                on_task_intervals_since_earned = 0
-                                log(f"ALLOWANCE — earned +1, now {allowances}/{ALLOWANCE_MAX}")
-                        if snooze_tokens < 1:
-                            on_task_sec_for_snooze += CHECK_INTERVAL
-                            if on_task_sec_for_snooze >= SNOOZE_EARN_SEC:
-                                snooze_tokens = 1
-                                on_task_sec_for_snooze = 0.0
-                                snooze_min = int(SNOOZE_DURATION_SEC // 60)
-                                log(f"SNOOZE — earned a snooze token ({snooze_min}m)")
-                                notify("Focus Guard", f"Nice focus! You've earned a {snooze_min}-minute snooze.")
-                    else:
-                        consecutive_on_task = 0
-                        intervals_off += 1
-                        if off_streak_start is None:
-                            off_streak_start = time.time()
-                        elapsed_so_far = time.time() - off_streak_start
-                        notify("Focus Guard", f"Off-task: {win_title!r} — {elapsed_so_far:.0f}s/{off_task_threshold_sec:.0f}s")
-
-                    allowance_str = f"  allowances={allowances}/{ALLOWANCE_MAX}" if ROLLING_ALLOWANCE else ""
-                    status = "ON TASK ✓" if on_task else "OFF TASK ✗"
-                    log(f"CLIP — {status}  margin={margin:+.4f}  checks={check_count}  on={intervals_on}  off={intervals_off}{allowance_str}")
-                    log("CLIP — scores:")
-                    for label, score in sorted(labeled, key=lambda x: -x[1]):
-                        if label in ON_TASK_LABELS:
-                            tag = "(ON) "
-                        elif label in OFF_TASK_LABELS:
-                            tag = "(OFF)"
+                        cooldown_left = IDLE_NOTIFY_COOLDOWN_SEC - (now - last_idle_notify_time)
+                        log(f"IDLE — {idle_sec:.0f}s idle, notify cooldown {cooldown_left:.0f}s remaining")
+                    last_clip_check = now
+                else:
+                    if last_idle_notify_time is not None:
+                        log("IDLE — activity resumed after idle period")
+                        last_idle_notify_time = None
+                    check_count += 1
+                    log(f"{CLASSIFIER.upper()} — check #{check_count} starting screenshot...")
+                    path = None
+                    try:
+                        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as f:
+                            path = f.name
+                        os.unlink(path)  # let scrot create it fresh (won't overwrite existing file)
+                        take_screenshot(path)
+                        window_pid = get_active_window_pid() if violent else None
+                        if window_samples:
+                            _counts: dict[tuple[str, str], int] = {}
+                            for _s in window_samples:
+                                _counts[_s] = _counts.get(_s, 0) + 1
+                            _dominant = max(_counts, key=lambda k: _counts[k])
+                            win_title, win_class = _dominant
+                            log(f"WINDOW — {win_title!r} class={win_class!r} (dominant: {_counts[_dominant]}/{len(window_samples)} samples)  pid={window_pid}")
+                            window_samples.clear()
                         else:
-                            tag = "     "
-                        log(f"         {tag} {score:.4f}  {label}")
+                            win_title = get_active_window_title()
+                            win_class = get_active_window_class()
+                            log(f"WINDOW — {win_title!r} class={win_class!r} (no samples, live read)  pid={window_pid}")
+                        win_context = " | ".join(p for p in [win_class, win_title] if p) or "empty screen"
 
-                    bar_write(intervals_on, intervals_off, start_time, stop_time, violent)
+                        if bench_enabled and bench_count < BENCHMARK_MAX:
+                            _now_b = time.time()
+                            _last_b = bench_seen.get(win_title, 0)
+                            if _now_b - _last_b >= BENCHMARK_COOLDOWN_SEC:
+                                bench_count += 1
+                                bench_seen[win_title] = _now_b
+                                _ts_b = time.strftime("%Y%m%d_%H%M%S")
+                                _safe = re.sub(r'[^a-zA-Z0-9_-]', '_', win_title)[:50]
+                                _stem = f"{bench_count:04d}_{_ts_b}_{_safe}"
+                                shutil.copy2(path, os.path.join(BENCHMARK_DIR, _stem + ".png"))
+                                open(os.path.join(BENCHMARK_DIR, _stem + ".txt"), "w").write(f"context: {win_context}\n\n{_ocr_text(path)}")
+                                log(f"BENCHMARK — {bench_count}/{BENCHMARK_MAX} saved: {_stem}")
+                            else:
+                                _remaining = BENCHMARK_COOLDOWN_SEC - (_now_b - _last_b)
+                                log(f"BENCHMARK — skipping {win_title!r}, cooldown {_remaining:.0f}s remaining")
 
-                    if not on_task:
-                        elapsed_off = time.time() - off_streak_start
-                        if elapsed_off >= off_task_threshold_sec:
-                            # Grace period elapsed — ask via zenity. The answer is now binding:
-                            # on-task → save + spend allowance; off-task/timeout → lock/kill.
-                            acted = False
-                            if LEARNING_MODE and win_title:
-                                snooze_avail = snooze_tokens > 0
-                                earn_remaining = max(0.0, SNOOZE_EARN_SEC - on_task_sec_for_snooze)
-                                if ROLLING_ALLOWANCE:
-                                    can_ask = allowances > 0
-                                else:
-                                    can_ask = win_title not in asked_titles and len(asked_titles) < ZENITY_TITLE_BUDGET
-                                    if can_ask:
-                                        asked_titles.add(win_title)
-                                log(f"ZENITY — asking about {win_title!r} (allowances: {allowances}/{ALLOWANCE_MAX}, snooze={'available' if snooze_avail else f'earn {earn_remaining/60:.1f}m'})")
-                                user_says = ask_user(
-                                    win_title,
-                                    allowances if can_ask else 0,
-                                    ALLOWANCE_MAX,
-                                    snooze_avail,
-                                    earn_remaining,
-                                )
-                                if user_says is True and can_ask:
-                                    if ROLLING_ALLOWANCE:
-                                        allowances -= 1
-                                        log(f"ALLOWANCE — used 1 (override), now {allowances}/{ALLOWANCE_MAX}")
-                                    save_known_title(win_title)
-                                    log(f"LEARNED — '{win_title}' added to on-task list")
-                                    on_task = True
-                                    off_streak_start = None
-                                    acted = True
-                                elif user_says == "snooze":
-                                    last_snooze_time = now
-                                    snooze_tokens -= 1
+                        # Green-light: recent on-task (title+class) skips inference entirely
+                        recent = load_recent_on_task()
+                        if win_title and any(
+                            e.get("title") == win_title and e.get("wm_class", "") == win_class
+                            for e in recent
+                        ):
+                            log(f"RECENT ON-TASK — green-lit {win_title!r} class={win_class!r}, skipping inference")
+                            on_task, margin, labeled = True, 1.0, [("recent on-task window", 1.0)]
+                        else:
+                            ocr = _ocr_text(path)
+                            log(f"OCR — {len(ocr)} chars: {ocr[:120]!r}")
+                            log(f"{CLASSIFIER.upper()} — running inference...")
+                            log(f"WINDOW — context={win_context!r}")
+                            on_task, margin, labeled = check_on_task(model, path, window_title=win_context)
+
+                        if on_task:
+                            record_on_task(win_title, win_class, margin)
+                            intervals_on += 1
+                            consecutive_on_task += 1
+                            if consecutive_on_task >= CONSECUTIVE_ON_TASK_REQUIRED:
+                                off_streak_start = None
+                            if ROLLING_ALLOWANCE and allowances < ALLOWANCE_MAX:
+                                on_task_intervals_since_earned += 1
+                                earn_after = int(ALLOWANCE_EARN_MINUTES * 60 / CHECK_INTERVAL)
+                                if on_task_intervals_since_earned >= earn_after:
+                                    allowances += 1
+                                    on_task_intervals_since_earned = 0
+                                    log(f"ALLOWANCE — earned +1, now {allowances}/{ALLOWANCE_MAX}")
+                            if snooze_tokens < 1:
+                                on_task_sec_for_snooze += CHECK_INTERVAL
+                                if on_task_sec_for_snooze >= SNOOZE_EARN_SEC:
+                                    snooze_tokens = 1
                                     on_task_sec_for_snooze = 0.0
-                                    off_streak_start = None
-                                    consecutive_on_task = 0
-                                    resume_at = datetime.fromtimestamp(now + SNOOZE_DURATION_SEC).strftime('%H:%M:%S')
-                                    log(f"SNOOZE — activated for {SNOOZE_DURATION_SEC/60:.0f}m, checks resume at {resume_at}")
-                                    notify("Focus Guard", f"Snoozed — checks resume at {resume_at}. Earn {SNOOZE_EARN_SEC/60:.0f}m on-task for next snooze.")
-                                    acted = True
-                                else:
-                                    log("ZENITY — confirmed off-task (or timed out), locking/killing")
-
-                            if not acted:
-                                if violent and window_pid:
-                                    notify("Focus Guard", f"Off-task {elapsed_off:.0f}s — killing window (PID {window_pid}) in 4s...")
-                                    time.sleep(4)
-                                    kill_window(window_pid)
-                                else:
-                                    notify("Focus Guard", f"Off-task {elapsed_off:.0f}s — locking in 4s...")
-                                    lock_screen()
-                                # Restart the grace period after acting — prevents zenity from
-                                # firing on every check while the off-task window stays focused.
-                                off_streak_start = time.time()
-                                consecutive_on_task = 0
+                                    snooze_min = int(SNOOZE_DURATION_SEC // 60)
+                                    log(f"SNOOZE — earned a snooze token ({snooze_min}m)")
+                                    notify("Focus Guard", f"Nice focus! You've earned a {snooze_min}-minute snooze.", hint="good")
                         else:
-                            log(f"OFF-TASK — {elapsed_off:.0f}s/{off_task_threshold_sec:.0f}s grace period, holding")
+                            consecutive_on_task = 0
+                            intervals_off += 1
+                            if off_streak_start is None:
+                                off_streak_start = time.time()
+                            elapsed_so_far = time.time() - off_streak_start
+                            action = "kill" if violent else "refocus"
+                            notify("Focus Guard", f"⚠️ Off-task: {win_title!r} — {elapsed_so_far:.0f}s/{off_task_threshold_sec:.0f}s ({action})", hint="warn")
 
-                    clip_failure_count = 0
-                except Exception as e:
-                    clip_failure_count += 1
-                    log(f"CLIP ERROR — {e} (consecutive: {clip_failure_count})")
-                    traceback.print_exc()
-                    notify(
-                        "Focus Guard — CLIP error",
-                        f"CLIP inference failed ({clip_failure_count}x): {e}. If this repeats, delete {MODELS_CACHE_DIR} and restart focus_guard.service to re-download.",
-                    )
-                    if clip_failure_count >= 3:
-                        log("CLIP — 3 consecutive failures, exiting so service can restart")
+                        allowance_str = f"  allowances={allowances}/{ALLOWANCE_MAX}" if ROLLING_ALLOWANCE else ""
+                        status = "ON TASK ✓" if on_task else "OFF TASK ✗"
+                        log(f"{CLASSIFIER.upper()} — {status}  margin={margin:+.4f}  checks={check_count}  on={intervals_on}  off={intervals_off}{allowance_str}")
+                        log(f"{CLASSIFIER.upper()} — scores:")
+                        for label, score in sorted(labeled, key=lambda x: -x[1]):
+                            if label in ON_TASK_LABELS:
+                                tag = "(ON) "
+                            elif label in OFF_TASK_LABELS:
+                                tag = "(OFF)"
+                            else:
+                                tag = "     "
+                            log(f"         {tag} {score:.4f}  {label}")
+
+                        bar_write(intervals_on, intervals_off, start_time, stop_time, violent, on_task=on_task)
+
+                        if not on_task:
+                            elapsed_off = time.time() - off_streak_start
+                            if elapsed_off >= off_task_threshold_sec:
+                                acted = False
+                                if LEARNING_MODE and win_title and margin < CONFIDENT_OFF_TASK_MARGIN:
+                                    log(f"ZENITY — skipping (margin={margin:+.4f} < {CONFIDENT_OFF_TASK_MARGIN:+.4f}, confident off-task)")
+                                elif LEARNING_MODE and win_title:
+                                    snooze_avail = snooze_tokens > 0
+                                    earn_remaining = max(0.0, SNOOZE_EARN_SEC - on_task_sec_for_snooze)
+                                    if ROLLING_ALLOWANCE:
+                                        can_ask = allowances > 0
+                                    else:
+                                        can_ask = win_title not in asked_titles and len(asked_titles) < ZENITY_TITLE_BUDGET
+                                        if can_ask:
+                                            asked_titles.add(win_title)
+                                    log(f"ZENITY — asking about {win_title!r} (allowances: {allowances}/{ALLOWANCE_MAX}, snooze={'available' if snooze_avail else f'earn {earn_remaining/60:.1f}m'})")
+                                    user_says = ask_user(
+                                        win_title,
+                                        allowances if can_ask else 0,
+                                        ALLOWANCE_MAX,
+                                        snooze_avail,
+                                        earn_remaining,
+                                    )
+                                    if user_says is True and can_ask:
+                                        if ROLLING_ALLOWANCE:
+                                            allowances -= 1
+                                            log(f"ALLOWANCE — used 1 (override), now {allowances}/{ALLOWANCE_MAX}")
+                                        record_on_task(win_title, win_class, 1.0)
+                                        log(f"LEARNED — {win_title!r} class={win_class!r} added to recent on-task list")
+                                        on_task = True
+                                        off_streak_start = None
+                                        acted = True
+                                    elif user_says == "snooze":
+                                        last_snooze_time = now
+                                        snooze_tokens -= 1
+                                        on_task_sec_for_snooze = 0.0
+                                        off_streak_start = None
+                                        consecutive_on_task = 0
+                                        resume_at = datetime.fromtimestamp(now + SNOOZE_DURATION_SEC).strftime('%H:%M:%S')
+                                        log(f"SNOOZE — activated for {SNOOZE_DURATION_SEC/60:.0f}m, checks resume at {resume_at}")
+                                        notify("Focus Guard", f"Snoozed — checks resume at {resume_at}. Earn {SNOOZE_EARN_SEC/60:.0f}m on-task for next snooze.", hint="good")
+                                        acted = True
+                                    else:
+                                        log("ZENITY — confirmed off-task (or timed out), locking/killing")
+                                        # Let X11 process the post-zenity FocusIn (restoring focus to
+                                        # the off-task window) before we try to refocus, so our
+                                        # i3-msg focus isn't clobbered by a delayed event.
+                                        time.sleep(0.3)
+
+                                if not acted:
+                                    if violent and window_pid:
+                                        notify("Focus Guard", f"⚠️ Off-task {elapsed_off:.0f}s — killing window (PID {window_pid}) in 4s...", hint="lock")
+                                        time.sleep(4)
+                                        kill_window(window_pid)
+                                    else:
+                                        refocused = focus_known_on_task_window()
+                                        if refocused:
+                                            notify("Focus Guard", f"⚠️ Off-task {elapsed_off:.0f}s — refocused to on-task window", hint="warn")
+                                        else:
+                                            notify("Focus Guard", f"⚠️ Off-task {elapsed_off:.0f}s — no on-task window found, locking in 4s...", hint="lock")
+                                            lock_screen()
+                                    consecutive_on_task = 0
+                            else:
+                                log(f"OFF-TASK — {elapsed_off:.0f}s/{off_task_threshold_sec:.0f}s grace period, holding")
+
+                        clip_failure_count = 0
+                    except Exception as e:
+                        clip_failure_count += 1
+                        log(f"{CLASSIFIER.upper()} ERROR — {e} (consecutive: {clip_failure_count})")
+                        traceback.print_exc()
                         notify(
-                            "Focus Guard — stopping",
-                            f"CLIP failed 3x in a row. Re-download with: rm -rf {MODELS_CACHE_DIR} && sudo systemctl restart focus_guard.service",
+                            "Focus Guard — inference error",
+                            f"MiniLM inference failed ({clip_failure_count}x): {e}.",
+                            hint="lock",
                         )
-                        exit_reason = "clip_failures"
-                        break
-                finally:
-                    if path is not None:
-                        if CAPTURE_DIR:
-                            try:
-                                os.makedirs(CAPTURE_DIR, exist_ok=True)
-                                ts = time.strftime("%Y%m%d_%H%M%S")
-                                dest = os.path.join(CAPTURE_DIR, f"{ts}_{check_count:04d}.png")
-                                os.rename(path, dest)
-                                path = None
-                            except OSError as e:
-                                log(f"CAPTURE — archive to {CAPTURE_DIR} failed: {e}")
+                        if clip_failure_count >= 3:
+                            log(f"{CLASSIFIER.upper()} — 3 consecutive failures, exiting so service can restart")
+                            notify(
+                                "Focus Guard — stopping",
+                                "MiniLM failed 3x in a row. Check data/models/all-MiniLM-L6-v2-onnx/ and restart focus_guard.service.",
+                                hint="lock",
+                            )
+                            exit_reason = "inference_failures"
+                            break
+                    finally:
                         if path is not None:
-                            try:
-                                os.unlink(path)
-                            except OSError:
-                                pass
-                    last_clip_check = time.time()
+                            if CAPTURE_DIR:
+                                try:
+                                    os.makedirs(CAPTURE_DIR, exist_ok=True)
+                                    ts = time.strftime("%Y%m%d_%H%M%S")
+                                    dest = os.path.join(CAPTURE_DIR, f"{ts}_{check_count:04d}.png")
+                                    os.rename(path, dest)
+                                    path = None
+                                except OSError as e:
+                                    log(f"CAPTURE — archive to {CAPTURE_DIR} failed: {e}")
+                            if path is not None:
+                                try:
+                                    os.unlink(path)
+                                except OSError:
+                                    pass
+                        last_clip_check = time.time()
 
             # Poll for the backdoor file frequently so `touch /tmp/focus_guard_stop`
             # is noticed within ~0.5s instead of waiting for the next loop iteration.
@@ -877,7 +1079,7 @@ def main():
                 if _i % 6 == 0:  # sample every ~3s
                     _t = get_active_window_title()
                     if _t:
-                        window_samples.append(_t)
+                        window_samples.append((_t, get_active_window_class()))
                 time.sleep(0.5)
     except SystemExit:
         raise
@@ -885,7 +1087,7 @@ def main():
         exit_reason = f"exception: {e}"
         log(f"FATAL — unhandled exception in main loop: {e}")
         traceback.print_exc()
-        notify("Focus Guard — crashed", f"Unexpected error: {e}")
+        notify("Focus Guard — crashed", f"Unexpected error: {e}", hint="lock")
         raise
     finally:
         log(f"SESSION END — reason={exit_reason!r}  on={intervals_on}  off={intervals_off}  checks={check_count}")
